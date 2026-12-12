@@ -1942,7 +1942,7 @@ static void test_socks5_udp_dropped_dns_query_not_pending() {
   struct sockaddr_in zdtun_addr;
   zdtun_ip_t proxy_ip = {0};
   const char query[32] = {0};
-  const char reply[32] = {0, 0, (char) 0x80, (char) 0x80}; // QR and RA flags
+  const char reply[32] = {0, 0, (char) 0x80}; // only the QR flag, as RA is optional
   uint16_t relay_port;
   int relay_sock = open_udp_socket(&relay_port);
 
