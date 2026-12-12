@@ -79,7 +79,7 @@ endforeach()
 
 add_executable(stack stack.c test_utils.c ../zdtun.c ../utils.c)
 target_include_directories(stack PRIVATE ..)
-target_link_options(stack PRIVATE -Wl,--wrap=connect,--wrap=socket)
+target_link_options(stack PRIVATE -Wl,--wrap=connect,--wrap=socket,--wrap=sendmsg)
 add_dependencies(run_tests stack)
 
 set(STACK_TESTS
@@ -123,6 +123,17 @@ set(STACK_TESTS
   ipv6_udp_zero_checksum_not_sent
   ipv6_udp_to_scoped_addr_dropped
   ipv6_client_ipv4_socks5_proxy
+  socks5_udp_associate
+  socks5_udp_split_reply_unspecified_bnd
+  ipv6_client_ipv4_socks5_udp
+  socks5_udp_to_scoped_addr_dropped
+  socks5_udp_associate_refused
+  socks5_udp_closed_with_tcp_connection
+  socks5_udp_fragment_dropped
+  socks5_udp_unexpected_source_dropped
+  socks5_udp_ipv4_mapped_source
+  ipv6_client_socks5_udp_dnat_to_ipv4
+  socks5_udp_dropped_dns_query_not_pending
 )
 
 foreach(TEST_NAME ${STACK_TESTS})

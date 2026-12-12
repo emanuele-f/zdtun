@@ -2,7 +2,7 @@
  * Zero Dep Tunnel: VPN library without dependencies
  * ----------------------------------------------------------------------------
  *
- * Copyright (C) 2021 - Emanuele Faranda
+ * Copyright (C) 2021-26 - Emanuele Faranda
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU Lesser General Public License as published by
@@ -37,5 +37,7 @@ typedef enum {
 
 int socks5_connect(zdtun_t *tun, zdtun_conn_t *conn);
 int handle_socks5_reply(zdtun_t *tun, zdtun_conn_t *conn, char *data, int len);
+int handle_socks5_udp_fwd(zdtun_t *tun, const zdtun_pkt_t *pkt, zdtun_conn_t *conn);
+int handle_socks5_udp_fd(zdtun_t *tun, zdtun_conn_t *conn, const fd_set *rd_fds, const fd_set *wr_fds);
 
 #endif

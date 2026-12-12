@@ -2,7 +2,7 @@
  * Zero Dep Tunnel: VPN library without dependencies
  * ----------------------------------------------------------------------------
  *
- * Copyright (C) 2021 - Emanuele Faranda
+ * Copyright (C) 2021-26 - Emanuele Faranda
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU Lesser General Public License as published by
@@ -26,6 +26,8 @@
 // See https://en.wikipedia.org/wiki/SOCKS#SOCKS5
 
 #define SOCKS5_AUTH_USERNAME_PASSWORD 0x02
+#define SOCKS5_UDP_MAX_QUEUED 16
+#define SOCKS5_UDP_MAX_HEADER_LEN 22
 
 PACK_ON
 struct socks5_srv_choice {
@@ -108,28 +110,53 @@ static int socks5_auth(zdtun_t *tun, zdtun_conn_t *conn) {
 
 /* ******************************************************* */
 
-static int socks5_req(zdtun_t *tun, zdtun_conn_t *conn) {
-  uint8_t req[32], *p;
+// Writes the address type, the destination address and port, returning their size
+static int socks5_put_dst(const zdtun_conn_t *conn, uint8_t *p) {
+  const proxy_t *dnat = conn->dnat;
+  uint8_t ipver = dnat ? dnat->ipver : conn->tuple.ipver;
+  const zdtun_ip_t *ip = dnat ? &dnat->ip : &conn->tuple.dst_ip;
+  const uint16_t *port = dnat ? &dnat->port : &conn->tuple.dst_port;
   int addrsize;
 
-  p = req;
-  (*p++) = 5; // ver
-  (*p++) = 1; // cmd: TCP/IP connection
-  (*p++) = 0; // reserved
-
-  if(conn->tuple.ipver == 4) {
+  if(ipver == 4) {
     (*p++) = 1; // IPv4 address
-    memcpy(p, &conn->tuple.dst_ip.ip4, 4);
+    memcpy(p, &ip->ip4, 4);
     addrsize = 4;
   } else {
     (*p++) = 4; // IPv6 address
-    memcpy(p, &conn->tuple.dst_ip.ip6, 16);
+    memcpy(p, &ip->ip6, 16);
     addrsize = 16;
   }
 
-  memcpy(p+addrsize, &conn->tuple.dst_port, 2);
+  memcpy(p+addrsize, port, 2);
 
-  if(send(conn->sock, req, 6+addrsize, 0) < 0)
+  return 1+addrsize+2;
+}
+
+/* ******************************************************* */
+
+static int socks5_req(zdtun_t *tun, zdtun_conn_t *conn) {
+  uint8_t req[32], *p;
+
+  p = req;
+  (*p++) = 5; // ver
+
+  if(conn->tuple.ipproto == IPPROTO_UDP) {
+    (*p++) = 3; // cmd: UDP port association
+    (*p++) = 0; // reserved
+
+    // The relay socket is only opened after the reply, so its address is
+    // not known yet. All zeros, as specified in RFC 1928 7
+    (*p++) = 1; // IPv4 address
+    memset(p, 0, 6);
+    p += 6;
+  } else {
+    (*p++) = 1; // cmd: TCP/IP connection
+    (*p++) = 0; // reserved
+    p += socks5_put_dst(conn, p);
+  }
+
+  if(send(conn->sock, req, p - req, 0) < 0)
     return close_with_socket_error(tun, conn, "SOCKS5_CONNECTING send");
 
   //debug("SOCKS5_CONNECTING sent");
@@ -219,6 +246,9 @@ int handle_socks5_reply(zdtun_t *tun, zdtun_conn_t *conn, char *data, int len) {
       // DSTPORT
       to_skip += 2;
 
+      if(conn->tuple.ipproto == IPPROTO_UDP)
+        conn->udp.relay_ipver = (addrtype == 1) ? 4 : 6;
+
       // some proxies split the BND address and port in different messages,
       // use SOCKS5_SKIP_BND to skip such bytes
       conn->socks5_skip = to_skip;
@@ -230,6 +260,13 @@ int handle_socks5_reply(zdtun_t *tun, zdtun_conn_t *conn, char *data, int len) {
       return 0;
     }
   } else if((conn->socks5_status == SOCKS5_SKIP_BND) && (len <= conn->socks5_skip)) {
+    if(conn->tuple.ipproto == IPPROTO_UDP) {
+      // The BND address and port of the relay, where the datagrams must be sent
+      int bnd_len = ((conn->udp.relay_ipver == 4) ? 4 : 16) + 2;
+
+      memcpy(conn->udp.relay_bnd + bnd_len - conn->socks5_skip, data, len);
+    }
+
     conn->socks5_skip -= len;
 
     if(conn->socks5_skip == 0) {
@@ -244,4 +281,312 @@ int handle_socks5_reply(zdtun_t *tun, zdtun_conn_t *conn, char *data, int len) {
     zdtun_conn_close(tun, conn, CONN_STATUS_SOCKS5_ERROR);
     return -1;
   }
+}
+
+/* ******************************************************* */
+
+// See RFC 1928 7: each datagram carries a header with its destination
+static int send_socks5_udp(zdtun_t *tun, zdtun_conn_t *conn, const char *data, uint16_t len) {
+  uint8_t hdr[SOCKS5_UDP_MAX_HEADER_LEN], *p;
+
+  p = hdr;
+  (*p++) = 0; // reserved
+  (*p++) = 0;
+  (*p++) = 0; // fragment number: standalone datagram
+  p += socks5_put_dst(conn, p);
+
+  // send the header and the data without copies
+#ifdef WIN32
+  WSABUF bufs[2] = {
+    {.len = p - hdr, .buf = (char*) hdr},
+    {.len = len, .buf = (char*) data},
+  };
+  DWORD sent;
+  int rv = WSASend(conn->udp.relay_sock, bufs, 2, &sent, 0, NULL, NULL);
+#else
+  struct iovec iov[2] = {
+    {.iov_base = hdr, .iov_len = p - hdr},
+    {.iov_base = (void*) data, .iov_len = len},
+  };
+  struct msghdr msg = {.msg_iov = iov, .msg_iovlen = 2};
+  int rv = sendmsg(conn->udp.relay_sock, &msg, 0);
+#endif
+
+  if(rv < 0) {
+    // Reported after an ICMP fragmentation needed, only this datagram is lost
+    if(socket_errno == socket_msg_size) {
+      debug("SOCKS5 UDP datagram too big, dropping");
+      return 0;
+    }
+
+    close_with_socket_error(tun, conn, "SOCKS5 UDP send");
+    return -1;
+  }
+
+  check_dns_request(conn, data, len);
+
+  return 0;
+}
+
+/* ******************************************************* */
+
+static int enqueue_socks5_udp(zdtun_t *tun, zdtun_conn_t *conn, const char *data, uint16_t len) {
+  udp_data_t *item;
+
+  item = calloc(1, sizeof(udp_data_t) + len);
+  if(!item) {
+    error("calloc(udp_data_t) failed");
+    zdtun_conn_close(tun, conn, CONN_STATUS_ERROR);
+    return -1;
+  }
+
+  item->len = len;
+  memcpy(item->data, data, len);
+
+  // append
+  if(conn->udp.tx_queue) {
+    udp_data_t *cur = conn->udp.tx_queue;
+    while(cur->next)
+      cur = cur->next;
+    cur->next = item;
+  } else
+    conn->udp.tx_queue = item;
+
+  conn->udp.tx_queue_len++;
+
+  return 0;
+}
+
+/* ******************************************************* */
+
+// The UDP association is kept alive by a TCP connection to the proxy (conn->sock),
+// which is established first. Meanwhile, the client datagrams are queued.
+int handle_socks5_udp_fwd(zdtun_t *tun, const zdtun_pkt_t *pkt, zdtun_conn_t *conn) {
+  if(conn->status == CONN_STATUS_NEW) {
+    int family = (tun->socks5.ipver == 4) ? PF_INET : PF_INET6;
+    int rv;
+
+    debug("Allocating new SOCKS5 UDP association for port %d", ntohs(conn->tuple.src_port));
+
+    // protocol 0, so that it is not accounted as a TCP connection
+    socket_t sock = open_socket(tun, family, SOCK_STREAM, 0);
+
+    if(sock == INVALID_SOCKET) {
+      error("Cannot create SOCKS5 TCP socket[%d]", socket_errno);
+      zdtun_conn_close(tun, conn, CONN_STATUS_SOCKET_ERROR);
+      return -1;
+    }
+
+    conn->sock = sock;
+
+    // The relay socket is opened later, so its socket must not be taken by other connections
+    conn->udp.relay_reserved = 1;
+    tun->reserved_sockets++;
+
+    if((rv = connect_tcp_socket(tun, conn)) != 0)
+      return rv;
+
+    if(conn->status >= CONN_STATUS_CLOSED)
+      return 0;
+  }
+
+  if(tun->callbacks.account_packet)
+    tun->callbacks.account_packet(tun, pkt, 1 /* to zdtun */, conn);
+
+  if(socks5_in_progress(conn)) {
+    if(conn->udp.tx_queue_len >= SOCKS5_UDP_MAX_QUEUED) {
+      debug("SOCKS5 UDP queue full, dropping datagram");
+      return 0;
+    }
+
+    return enqueue_socks5_udp(tun, conn, pkt->l7, pkt->l7_len);
+  }
+
+  send_socks5_udp(tun, conn, pkt->l7, pkt->l7_len);
+
+  return 0;
+}
+
+/* ******************************************************* */
+
+static int socks5_udp_established(zdtun_t *tun, zdtun_conn_t *conn) {
+  static const uint8_t unspecified[16] = {0};
+  uint8_t ipver = conn->udp.relay_ipver;
+  int ip_len = (ipver == 4) ? 4 : 16;
+  zdtun_ip_t relay_ip = {0};
+  uint16_t relay_port;
+
+  memcpy(&relay_ip, conn->udp.relay_bnd, ip_len);
+  memcpy(&relay_port, conn->udp.relay_bnd + ip_len, 2);
+
+  // An unspecified address means the address of the proxy
+  if(!memcmp(&relay_ip, unspecified, ip_len)) {
+    relay_ip = tun->socks5.ip;
+    ipver = tun->socks5.ipver;
+  }
+
+  struct sockaddr_in6 relay_addr = {0};
+  socklen_t addrlen;
+  fill_sockaddr(ipver, &relay_ip, relay_port, &relay_addr, &addrlen);
+
+  release_relay_socket(tun, conn);
+  socket_t sock = open_socket(tun, (ipver == 4) ? PF_INET : PF_INET6, SOCK_DGRAM, IPPROTO_UDP);
+
+  if(sock == INVALID_SOCKET) {
+    error("Cannot create SOCKS5 UDP socket[%d]", socket_errno);
+    zdtun_conn_close(tun, conn, CONN_STATUS_SOCKET_ERROR);
+    return -1;
+  }
+
+  conn->udp.relay_sock = sock;
+
+  if(connect(sock, (struct sockaddr *) &relay_addr, addrlen) == SOCKET_ERROR)
+    return close_with_socket_error(tun, conn, "SOCKS5 UDP connect");
+
+  while(conn->udp.tx_queue) {
+    udp_data_t *item = conn->udp.tx_queue;
+    int rv;
+
+    conn->udp.tx_queue = item->next;
+    conn->udp.tx_queue_len--;
+
+    rv = send_socks5_udp(tun, conn, item->data, item->len);
+    free(item);
+
+    if(rv != 0)
+      return rv;
+  }
+
+  return 0;
+}
+
+/* ******************************************************* */
+
+static int handle_socks5_udp_ctrl(zdtun_t *tun, zdtun_conn_t *conn) {
+  char buf[64];
+  int len = recv(conn->sock, buf, sizeof(buf), 0);
+
+  if(len == SOCKET_ERROR)
+    return close_with_socket_error(tun, conn, "SOCKS5 TCP recv");
+
+  if(len == 0) {
+    // The UDP association terminates with the TCP connection (RFC 1928 7)
+    debug("SOCKS5 server closed the UDP association");
+
+    zdtun_conn_close(tun, conn, socks5_in_progress(conn) ?
+      CONN_STATUS_SOCKS5_ERROR : CONN_STATUS_CLOSED);
+    return 0;
+  }
+
+  if(!socks5_in_progress(conn)) {
+    debug("Ignoring %d bytes from the SOCKS5 TCP connection", len);
+    return 0;
+  }
+
+  int rv = handle_socks5_reply(tun, conn, buf, len);
+
+  if((rv != 0) || (conn->socks5_status != SOCKS5_ESTABLISHED))
+    return rv;
+
+  return socks5_udp_established(tun, conn);
+}
+
+/* ******************************************************* */
+
+// Returns the size of the header of a datagram received from the relay, -1 if invalid
+static int socks5_udp_header_len(const uint8_t *hdr, int len) {
+  int hdr_len;
+
+  // fragmentation is not currently supported
+  if((len < 5) || (hdr[2] != 0))
+    return -1;
+
+  switch(hdr[3]) {
+    case 1: // IPv4 address
+      hdr_len = 4 + 4 + 2;
+      break;
+    case 3: // domain name
+      hdr_len = 4 + 1 + hdr[4] + 2;
+      break;
+    case 4: // IPv6 address
+      hdr_len = 4 + 16 + 2;
+      break;
+    default:
+      return -1;
+  }
+
+  return (hdr_len <= len) ? hdr_len : -1;
+}
+
+/* ******************************************************* */
+
+// src starts at the ATYP of the relay datagram header
+static int socks5_udp_src_matches(const zdtun_conn_t *conn, const uint8_t *src, int src_len) {
+  static const uint8_t ipv4_mapped_prefix[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+  uint8_t expected_src[SOCKS5_UDP_MAX_HEADER_LEN];
+  int expected_len = socks5_put_dst(conn, expected_src);
+
+  // Relays using a dual-stack socket may report an IPv4 source as IPv4-mapped IPv6
+  if((expected_src[0] == 1) && (src[0] == 4) && (src_len == (1 + 16 + 2)) &&
+      !memcmp(src + 1, ipv4_mapped_prefix, sizeof(ipv4_mapped_prefix)))
+    return !memcmp(src + 1 + sizeof(ipv4_mapped_prefix), expected_src + 1, 4 + 2);
+
+  return (src_len == expected_len) && !memcmp(src, expected_src, expected_len);
+}
+
+/* ******************************************************* */
+
+static int handle_socks5_udp_reply(zdtun_t *tun, zdtun_conn_t *conn) {
+  int iphdr_len = zdtun_iphdr_len(tun, conn);
+  char *payload_ptr = tun->reply_buf + iphdr_len + sizeof(struct udphdr);
+  int len = recv(conn->udp.relay_sock, payload_ptr, REPLY_BUF_SIZE-iphdr_len-sizeof(struct udphdr), 0);
+
+  if(len == SOCKET_ERROR) {
+    // A pending ICMP "fragmentation needed" error, the socket is still usable
+    if(socket_errno == socket_msg_size)
+      return 0;
+
+    close_with_socket_error(tun, conn, "SOCKS5 UDP recv");
+    return -1;
+  }
+
+  int hdr_len = socks5_udp_header_len((uint8_t*) payload_ptr, len);
+
+  if(hdr_len < 0) {
+    debug("Dropping invalid SOCKS5 UDP datagram (%d bytes)", len);
+    return 0;
+  }
+
+  // Many relays forward the datagrams of any remote host; verify them before delivery
+  if(!socks5_udp_src_matches(conn, (uint8_t*) payload_ptr + 3, hdr_len - 3)) {
+    debug("Dropping SOCKS5 UDP datagram from an unexpected source");
+    return 0;
+  }
+
+  memmove(payload_ptr, payload_ptr + hdr_len, len - hdr_len);
+
+  return send_udp_reply(tun, conn, len - hdr_len);
+}
+
+/* ******************************************************* */
+
+int handle_socks5_udp_fd(zdtun_t *tun, zdtun_conn_t *conn, const fd_set *rd_fds, const fd_set *wr_fds) {
+  // The relay socket may be changed below, only handle reads for the current one
+  socket_t relay_sock = conn->udp.relay_sock;
+  int rv = 0;
+
+  if(conn->status == CONN_STATUS_CONNECTING)
+    return FD_ISSET(conn->sock, wr_fds) ? handle_tcp_connect_async(tun, conn) : 0;
+
+  if(FD_ISSET(conn->sock, rd_fds)) {
+    rv = handle_socks5_udp_ctrl(tun, conn);
+
+    if((rv != 0) || (conn->status >= CONN_STATUS_CLOSED))
+      return rv;
+  }
+
+  if((relay_sock != INVALID_SOCKET) && FD_ISSET(relay_sock, rd_fds))
+    rv = handle_socks5_udp_reply(tun, conn);
+
+  return rv;
 }

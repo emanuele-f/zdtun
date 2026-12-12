@@ -53,6 +53,7 @@
 /* ******************************************************* */
 
 static void destroy_conn(zdtun_t *tun, zdtun_conn_t *conn);
+static void purge_expired(zdtun_t *tun, int needed_sockets);
 
 #define default_mss(tun, conn) (tun->mtu - sizeof(struct tcphdr) -\
       ((conn->tuple.ipver == 4) ? sizeof(struct iphdr) : sizeof(struct ipv6_hdr)))
@@ -66,6 +67,13 @@ typedef struct tcp_data {
   uint8_t flags;
   char data[];
 } tcp_data_t;
+
+// A client datagram, queued until the SOCKS5 UDP association is established
+typedef struct udp_data {
+  struct udp_data* next;
+  uint16_t len;
+  char data[];
+} udp_data_t;
 
 // used to resolve port numbers for IP fragments
 typedef struct {
@@ -125,6 +133,16 @@ typedef struct zdtun_conn {
         uint8_t client_reset:1;
       };
     } tcp;
+
+    // Only used with SOCKS5, where conn->sock is the TCP control connection
+    struct {
+      socket_t relay_sock;     // the UDP socket to the proxy relay
+      udp_data_t *tx_queue;    // client datagrams to send once the association is established
+      uint8_t tx_queue_len;
+      uint8_t relay_reserved;
+      uint8_t relay_ipver;
+      uint8_t relay_bnd[18];   // BND.ADDR and BND.PORT of the UDP ASSOCIATE reply
+    } udp;
   };
 
   struct {
@@ -144,6 +162,7 @@ typedef struct zdtun_t {
   fd_set write_fds;
   uint32_t mtu;
   zdtun_statistics_t stats;
+  int reserved_sockets;
   time_t now;
   zdtun_pkt_t last_pkt; // store pkt here to prevent invalid memory access by subsequent API calls
   ip_frag_ports_t id2ports[65536];
@@ -222,7 +241,7 @@ static inline uint32_t udp_mapping_key(const zdtun_5tuple_t *tuple) {
 /* ******************************************************* */
 
 static socket_t open_socket(zdtun_t *tun, int domain, int type, int protocol) {
-  if(tun->stats.num_open_sockets >= MAX_NUM_SOCKETS)
+  if((tun->stats.num_open_sockets + tun->reserved_sockets) >= MAX_NUM_SOCKETS)
     return(INVALID_SOCKET);
 
   socket_t sock = socket(domain, type, protocol);
@@ -402,10 +421,26 @@ socket_t zdtun_conn_get_socket(const zdtun_conn_t *conn) {
   return conn->sock;
 }
 
-void zdtun_conn_proxy(zdtun_conn_t *conn) {
-  // NOTE: only TCP is currently supported
-  if(conn->tuple.ipproto == IPPROTO_TCP)
+static int is_broadcast_or_multicast(const zdtun_5tuple_t *tuple) {
+  if(tuple->ipver == 4) {
+    uint32_t ip = ntohl(tuple->dst_ip.ip4);
+
+    // 224.0.0.0/4 multicast
+    return((ip == INADDR_BROADCAST) || ((ip & 0xF0000000) == 0xE0000000));
+  }
+
+  return(tuple->dst_ip.ip6.s6_addr[0] == 0xFF);
+}
+
+uint8_t zdtun_conn_proxy(zdtun_conn_t *conn) {
+  // A SOCKS5 relay only reaches unicast destinations
+  if((conn->tuple.ipproto == IPPROTO_TCP) ||
+      ((conn->tuple.ipproto == IPPROTO_UDP) && !is_broadcast_or_multicast(&conn->tuple))) {
     conn->proxy_mode = PROXY_SOCKS5;
+    return 1;
+  }
+
+  return 0;
 }
 
 void zdtun_conn_dnat(zdtun_conn_t *conn, const zdtun_ip_t *proxy_ip, uint16_t proxy_port, uint8_t ipver) {
@@ -420,7 +455,10 @@ void zdtun_conn_dnat(zdtun_conn_t *conn, const zdtun_ip_t *proxy_ip, uint16_t pr
     free(conn->dnat);
 
   conn->dnat = proxy;
-  conn->proxy_mode = PROXY_DNAT;
+
+  // With SOCKS5, the proxy is asked to connect to the DNAT destination
+  if(conn->proxy_mode != PROXY_SOCKS5)
+    conn->proxy_mode = PROXY_DNAT;
 }
 
 /* ******************************************************* */
@@ -654,6 +692,30 @@ static void free_tx_queue(zdtun_conn_t *conn) {
 
 /* ******************************************************* */
 
+static void free_udp_queue(zdtun_conn_t *conn) {
+  udp_data_t *cur = conn->udp.tx_queue;
+
+  while(cur) {
+    udp_data_t *next = cur->next;
+    free(cur);
+    cur = next;
+  }
+
+  conn->udp.tx_queue = NULL;
+  conn->udp.tx_queue_len = 0;
+}
+
+/* ******************************************************* */
+
+static void release_relay_socket(zdtun_t *tun, zdtun_conn_t *conn) {
+  if(conn->udp.relay_reserved) {
+    conn->udp.relay_reserved = 0;
+    tun->reserved_sockets--;
+  }
+}
+
+/* ******************************************************* */
+
 // It is used to defer the destroy_conn function to let the user
 // consume the connection without accessing invalid memory. The connections
 // will be (later) destroyed by zdtun_purge_expired.
@@ -662,7 +724,8 @@ void zdtun_conn_close(zdtun_t *tun, zdtun_conn_t *conn, zdtun_conn_status_t stat
   if(conn->status >= CONN_STATUS_CLOSED)
     return;
 
-  if(conn->tuple.ipproto == IPPROTO_UDP) {
+  // A SOCKS5 relay port is picked by the proxy, so no mapping is used for it
+  if((conn->tuple.ipproto == IPPROTO_UDP) && (conn->proxy_mode != PROXY_SOCKS5)) {
     udp_mapping_t *mapping;
     uint32_t key = udp_mapping_key(&conn->tuple);
 
@@ -676,6 +739,14 @@ void zdtun_conn_close(zdtun_t *tun, zdtun_conn_t *conn, zdtun_conn_status_t stat
 
   close_socket(tun, conn->sock);
   conn->sock = INVALID_SOCKET;
+
+  if(conn->tuple.ipproto == IPPROTO_UDP) {
+    close_socket(tun, conn->udp.relay_sock);
+    conn->udp.relay_sock = INVALID_SOCKET;
+
+    release_relay_socket(tun, conn);
+    free_udp_queue(conn);
+  }
 
   // Must be set before sending the RST, as a send_client failure closes the connection again
   conn->status = (status >= CONN_STATUS_CLOSED) ? status : CONN_STATUS_CLOSED;
@@ -822,9 +893,12 @@ zdtun_conn_t* zdtun_lookup(zdtun_t *tun, const zdtun_5tuple_t *tuple, uint8_t cr
   }
 
   if(!conn && create) {
-    if(tun->stats.num_open_sockets >= MAX_NUM_SOCKETS) {
+    // A SOCKS5 UDP connection needs 2 sockets (TCP control and UDP relay)
+    int needed_sockets = ((tuple->ipproto == IPPROTO_UDP) && tun->socks5.ipver) ? 2 : 1;
+
+    if((tun->stats.num_open_sockets + tun->reserved_sockets + needed_sockets) > MAX_NUM_SOCKETS) {
       debug("Force purge!");
-      zdtun_purge_expired(tun);
+      purge_expired(tun, needed_sockets);
     }
 
     /* Add a new connection */
@@ -832,6 +906,9 @@ zdtun_conn_t* zdtun_lookup(zdtun_t *tun, const zdtun_5tuple_t *tuple, uint8_t cr
     conn->sock = INVALID_SOCKET;
     conn->tuple = *tuple;
     conn->tstamp = zdtun_now(tun);
+
+    if(conn->tuple.ipproto == IPPROTO_UDP)
+      conn->udp.relay_sock = INVALID_SOCKET;
 
     if(tun->callbacks.on_connection_open) {
       if(tun->callbacks.on_connection_open(tun, conn) != 0) {
@@ -861,13 +938,13 @@ zdtun_conn_t* zdtun_lookup(zdtun_t *tun, const zdtun_5tuple_t *tuple, uint8_t cr
 
 /* ******************************************************* */
 
-static void check_dns_request(zdtun_conn_t *conn, char *l4_payload, uint16_t l4_len) {
-  struct dns_packet *dns;
+static void check_dns_request(zdtun_conn_t *conn, const char *l4_payload, uint16_t l4_len) {
+  const struct dns_packet *dns;
 
   if((l4_len < sizeof(struct dns_packet)) || (conn->tuple.dst_port != ntohs(53)))
     return;
 
-  dns = (struct dns_packet*)l4_payload;
+  dns = (const struct dns_packet*)l4_payload;
 
   if((dns->flags & DNS_FLAGS_MASK) == DNS_TYPE_REQUEST)
     conn->dns.pending_queries++;
@@ -1122,6 +1199,26 @@ int zdtun_cmp_ip(int ipver, zdtun_ip_t *ip_a, zdtun_ip_t *ip_b) {
 
 /* ******************************************************* */
 
+static void fill_sockaddr(uint8_t ipver, const zdtun_ip_t *ip, uint16_t port,
+        struct sockaddr_in6 *addr6, socklen_t *addrlen) {
+  if(ipver == 4) {
+    // struct sockaddr_in is smaller than struct sockaddr_in6
+    struct sockaddr_in *addr4 = (struct sockaddr_in*)addr6;
+
+    addr4->sin_family = AF_INET;
+    addr4->sin_addr.s_addr = ip->ip4;
+    addr4->sin_port = port;
+    *addrlen = sizeof(struct sockaddr_in);
+  } else {
+    addr6->sin6_family = AF_INET6;
+    addr6->sin6_addr = ip->ip6;
+    addr6->sin6_port = port;
+    *addrlen = sizeof(struct sockaddr_in6);
+  }
+}
+
+/* ******************************************************* */
+
 static void fill_conn_sockaddr(zdtun_t *tun, zdtun_conn_t *conn,
         struct sockaddr_in6 *addr6, socklen_t *addrlen) {
   uint8_t ipver = sock_ipver(tun, conn);
@@ -1134,20 +1231,10 @@ static void fill_conn_sockaddr(zdtun_t *tun, zdtun_conn_t *conn,
   else
     proxy = NULL;
 
-  if(ipver == 4) {
-    // struct sockaddr_in is smaller than struct sockaddr_in6
-    struct sockaddr_in *addr4 = (struct sockaddr_in*)addr6;
-
-    addr4->sin_family = AF_INET;
-    addr4->sin_addr.s_addr = proxy ? proxy->ip.ip4 : conn->tuple.dst_ip.ip4;
-    addr4->sin_port = proxy ? proxy->port : conn->tuple.dst_port;
-    *addrlen = sizeof(struct sockaddr_in);
-  } else {
-    addr6->sin6_family = AF_INET6;
-    addr6->sin6_addr = proxy ? proxy->ip.ip6 : conn->tuple.dst_ip.ip6;
-    addr6->sin6_port = proxy ? proxy->port : conn->tuple.dst_port;
-    *addrlen = sizeof(struct sockaddr_in6);
-  }
+  if(proxy)
+    fill_sockaddr(ipver, &proxy->ip, proxy->port, addr6, addrlen);
+  else
+    fill_sockaddr(ipver, &conn->tuple.dst_ip, conn->tuple.dst_port, addr6, addrlen);
 }
 
 /* ******************************************************* */
@@ -1264,6 +1351,41 @@ static void update_tcp_window(zdtun_t *tun, zdtun_conn_t *conn, const struct tcp
 
 /* ******************************************************* */
 
+// Connects conn->sock to the server, or to the SOCKS5 proxy. The connect
+// may complete asynchronously, see handle_tcp_connect_async
+static int connect_tcp_socket(zdtun_t *tun, zdtun_conn_t *conn) {
+  struct sockaddr_in6 servaddr = {0};
+  socklen_t addrlen;
+
+  fill_conn_sockaddr(tun, conn, &servaddr, &addrlen);
+
+#ifdef WIN32
+  unsigned nonblocking = 1;
+  ioctlsocket(conn->sock, FIONBIO, &nonblocking);
+#else
+  int flags = fcntl(conn->sock, F_GETFL);
+
+  if(fcntl(conn->sock, F_SETFL, flags | O_NONBLOCK) == -1)
+    error("Cannot set socket non blocking: %d", errno);
+#endif
+
+  if(connect(conn->sock, (struct sockaddr *) &servaddr, addrlen) == SOCKET_ERROR) {
+    if(socket_errno != socket_in_progress) {
+      close_with_socket_error(tun, conn, "TCP connect");
+      return 0;
+    }
+
+    debug("Connection in progress");
+    conn->status = CONN_STATUS_CONNECTING;
+    FD_SET(conn->sock, &tun->write_fds);
+    return 0;
+  }
+
+  return tcp_socket_syn(tun, conn);
+}
+
+/* ******************************************************* */
+
 // returns 0 on success
 // returns <0 on error
 // no_ack: can be used to avoid sending the ACK to the client and keep
@@ -1306,23 +1428,6 @@ static int handle_tcp_fwd(zdtun_t *tun, const zdtun_pkt_t *pkt,
     val = 1;
     if(setsockopt(tcp_sock, SOL_TCP, TCP_NODELAY, &val, sizeof(val)) < 0)
       error("setsockopt TCP_NODELAY failed");
-
-    // Setup for the connection
-    struct sockaddr_in6 servaddr = {0};
-    socklen_t addrlen;
-    fill_conn_sockaddr(tun, conn, &servaddr, &addrlen);
-
-#ifdef WIN32
-    unsigned nonblocking = 1;
-    ioctlsocket(tcp_sock, FIONBIO, &nonblocking);
-#else
-    int flags = fcntl(tcp_sock, F_GETFL);
-
-    if(fcntl(tcp_sock, F_SETFL, flags | O_NONBLOCK) == -1)
-      error("Cannot set socket non blocking: %d", errno);
-#endif
-
-    uint8_t in_progress = 0;
 
     // Account the SYN
     if(tun->callbacks.account_packet)
@@ -1369,23 +1474,7 @@ static int handle_tcp_fwd(zdtun_t *tun, const zdtun_pkt_t *pkt,
     conn->tcp.window_scale = scale;
     conn->tcp.mss = mss;
 
-    // connect with the server
-    if(connect(tcp_sock, (struct sockaddr *) &servaddr, addrlen) == SOCKET_ERROR) {
-      if(socket_errno == socket_in_progress) {
-        debug("Connection in progress");
-        in_progress = 1;
-      } else {
-        close_with_socket_error(tun, conn, "TCP connect");
-        return 0;
-      }
-    }
-
-    if(!in_progress)
-      return tcp_socket_syn(tun, conn);
-
-    conn->status = CONN_STATUS_CONNECTING;
-    FD_SET(tcp_sock, &tun->write_fds);
-    return 0;
+    return connect_tcp_socket(tun, conn);
   }
 
   // Here a connection is already active
@@ -1610,13 +1699,18 @@ static int handle_udp_fwd(zdtun_t *tun, const zdtun_pkt_t *pkt, zdtun_conn_t *co
   uint8_t ipver = sock_ipver(tun, conn);
   int family = (ipver == 4) ? PF_INET : PF_INET6;
 
-  if(conn->status == CONN_STATUS_NEW) {
-    if((conn->proxy_mode == PROXY_NONE) && (ipver == 6) && is_ipv6_scoped_addr(conn->tuple.dst_ip.ip6.s6_addr)) {
-      debug("Dropping UDP6 packet to a link-local scoped address");
-      zdtun_conn_close(tun, conn, CONN_STATUS_UNREACHABLE);
-      return 0;
-    }
+  // Must precede the SOCKS5 handling, as the proxy cannot reach such addresses either
+  if((conn->status == CONN_STATUS_NEW) && !conn->dnat &&
+      (conn->tuple.ipver == 6) && is_ipv6_scoped_addr(conn->tuple.dst_ip.ip6.s6_addr)) {
+    debug("Dropping UDP6 packet to a link-local scoped address");
+    zdtun_conn_close(tun, conn, CONN_STATUS_UNREACHABLE);
+    return 0;
+  }
 
+  if(conn->proxy_mode == PROXY_SOCKS5)
+    return handle_socks5_udp_fwd(tun, pkt, conn);
+
+  if(conn->status == CONN_STATUS_NEW) {
     debug("Allocating new UDP socket for port %d", ntohs(data->uh_sport));
 
     socket_t udp_sock = open_socket(tun, family, SOCK_DGRAM, IPPROTO_UDP);
@@ -1673,6 +1767,12 @@ static int handle_udp_fwd(zdtun_t *tun, const zdtun_pkt_t *pkt, zdtun_conn_t *co
     tun->callbacks.account_packet(tun, pkt, 1 /* to zdtun */, conn);
 
   if(send(conn->sock, pkt->l7, pkt->l7_len, 0) < 0) {
+    // Reported after an ICMP fragmentation needed, only this datagram is lost
+    if(socket_errno == socket_msg_size) {
+      debug("UDP datagram too big, dropping");
+      return 0;
+    }
+
     close_with_socket_error(tun, conn, "UDP sendto");
     return 0;
   }
@@ -1964,15 +2064,10 @@ static int handle_tcp_reply(zdtun_t *tun, zdtun_conn_t *conn) {
 
 /* ******************************************************* */
 
-static int handle_udp_reply(zdtun_t *tun, zdtun_conn_t *conn) {
+// Sends to the client the l4_len bytes of server data, already in reply_buf
+static int send_udp_reply(zdtun_t *tun, zdtun_conn_t *conn, int l4_len) {
   int iphdr_len = zdtun_iphdr_len(tun, conn);
   char *payload_ptr = tun->reply_buf + iphdr_len + sizeof(struct udphdr);
-  int l4_len = recv(conn->sock, payload_ptr, REPLY_BUF_SIZE-iphdr_len-sizeof(struct udphdr), 0);
-
-  if(l4_len == SOCKET_ERROR) {
-    close_with_socket_error(tun, conn, "UDP recv");
-    return -1;
-  }
 
   // Reconstruct the UDP header
   int l3_len = l4_len + sizeof(struct udphdr);
@@ -2000,6 +2095,25 @@ static int handle_udp_reply(zdtun_t *tun, zdtun_conn_t *conn) {
   }
 
   return rv;
+}
+
+/* ******************************************************* */
+
+static int handle_udp_reply(zdtun_t *tun, zdtun_conn_t *conn) {
+  int iphdr_len = zdtun_iphdr_len(tun, conn);
+  char *payload_ptr = tun->reply_buf + iphdr_len + sizeof(struct udphdr);
+  int l4_len = recv(conn->sock, payload_ptr, REPLY_BUF_SIZE-iphdr_len-sizeof(struct udphdr), 0);
+
+  if(l4_len == SOCKET_ERROR) {
+    // A pending ICMP fragmentation needed error, the socket is still usable
+    if(socket_errno == socket_msg_size)
+      return 0;
+
+    close_with_socket_error(tun, conn, "UDP recv");
+    return -1;
+  }
+
+  return send_udp_reply(tun, conn, l4_len);
 }
 
 /* ******************************************************* */
@@ -2098,6 +2212,13 @@ int zdtun_handle_fd(zdtun_t *tun, const fd_set *rd_fds, const fd_set *wr_fds) {
     if(conn->sock == INVALID_SOCKET)
       continue;
 
+    if((ipproto == IPPROTO_UDP) && (conn->proxy_mode == PROXY_SOCKS5)) {
+      if((rv = handle_socks5_udp_fd(tun, conn, rd_fds, wr_fds)) != 0)
+        break;
+
+      continue;
+    }
+
     // With a zero window, recv would return 0, which means that the server has
     // closed. This also covers a read event which precedes the window update.
     // The server data or EOF can also precede the connect completion, which must
@@ -2142,8 +2263,9 @@ static inline int zdtun_conn_cmp_timestamp_asc(zdtun_conn_t *a, zdtun_conn_t *b)
 }
 
 // purges old connections. Harvests the closed connections (set by close_conn)
-// and purges them (assuming no dangling pointers around).
-void zdtun_purge_expired(zdtun_t *tun) {
+// and purges them (assuming no dangling pointers around). Old connections are
+// also purged to make room for needed_sockets new sockets.
+static void purge_expired(zdtun_t *tun, int needed_sockets) {
   zdtun_conn_t *conn, *tmp;
   time_t now = zdtun_now(tun);
 
@@ -2169,21 +2291,22 @@ void zdtun_purge_expired(zdtun_t *tun) {
     }
   }
 
-  if(tun->stats.num_open_sockets >= MAX_NUM_SOCKETS) {
-    int to_purge = tun->stats.num_open_sockets - NUM_SOCKETS_AFTER_PURGE;
-
-    debug("FORCE PURGE %d items", to_purge);
+  if((tun->stats.num_open_sockets + tun->reserved_sockets + needed_sockets) > MAX_NUM_SOCKETS) {
+    debug("FORCE PURGE %d sockets", tun->stats.num_open_sockets + tun->reserved_sockets - NUM_SOCKETS_AFTER_PURGE);
 
     HASH_SORT(tun->conn_table, zdtun_conn_cmp_timestamp_asc);
 
     HASH_ITER(hh, tun->conn_table, conn, tmp) {
-      if(to_purge == 0)
+      if((tun->stats.num_open_sockets + tun->reserved_sockets) <= NUM_SOCKETS_AFTER_PURGE)
         break;
 
       destroy_conn(tun, conn);
-      to_purge--;
     }
   }
+}
+
+void zdtun_purge_expired(zdtun_t *tun) {
+  purge_expired(tun, 1);
 }
 
 /* ******************************************************* */

@@ -2,7 +2,7 @@
  * Zero Dep Tunnel: VPN library without dependencies
  * ----------------------------------------------------------------------------
  *
- * Copyright (C) 2018-21 - Emanuele Faranda
+ * Copyright (C) 2018-26 - Emanuele Faranda
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU Lesser General Public License as published by
@@ -113,6 +113,7 @@ typedef SOCKET socket_t;
 #define socket_broken_pipe (WSAEPIPE)
 #define socket_net_unreachable (WSAENETUNREACH)
 #define socket_host_unreachable (WSAEHOSTUNREACH)
+#define socket_msg_size (WSAEMSGSIZE)
 #define SHUT_WR SD_SEND
 
 #else
@@ -135,6 +136,7 @@ typedef SOCKET socket_t;
 #define socket_broken_pipe (EPIPE)
 #define socket_net_unreachable (ENETUNREACH)
 #define socket_host_unreachable (EHOSTUNREACH)
+#define socket_msg_size (EMSGSIZE)
 typedef int socket_t;
 #define INVALID_SOCKET -1
 #define SOCKET_ERROR -1
@@ -494,7 +496,9 @@ const char* zdtun_conn_status2str(zdtun_conn_status_t status);
 
 /*
  * Set a socks5 proxy. Individual connections to proxy must be marked
- * by calling zdtun_conn_proxy.
+ * by calling zdtun_conn_proxy. TCP and unicast UDP connections are supported,
+ * the latter requires a proxy which supports the UDP ASSOCIATE command.
+ * zdtun_conn_proxy returns 1 if the connection will be proxied.
  */
 void zdtun_set_socks5_proxy(zdtun_t *tun, const zdtun_ip_t *proxy_ip, uint16_t proxy_port, uint8_t ipver);
 
@@ -506,7 +510,12 @@ void zdtun_set_socks5_userpass(zdtun_t *tun, const char *username, const char *p
 /* Connection methods */
 void* zdtun_conn_get_userdata(const zdtun_conn_t *conn);
 void zdtun_conn_set_userdata(zdtun_conn_t *conn, void *userdata);
-void zdtun_conn_proxy(zdtun_conn_t *conn);
+uint8_t zdtun_conn_proxy(zdtun_conn_t *conn);
+
+/*
+ * Redirect the connection to the specified destination. If the connection is
+ * also proxied, the proxy is asked to connect to such destination.
+ */
 void zdtun_conn_dnat(zdtun_conn_t *conn, const zdtun_ip_t *proxy_ip, uint16_t proxy_port, uint8_t ipver);
 void zdtun_conn_close(zdtun_t *tun, zdtun_conn_t *conn, zdtun_conn_status_t status);
 const zdtun_5tuple_t* zdtun_conn_get_5tuple(const zdtun_conn_t *conn);

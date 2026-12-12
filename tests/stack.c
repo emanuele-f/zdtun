@@ -44,11 +44,16 @@
 #define POLL_TIMEOUT_USEC 100000
 #define SOCKS5_REQ_LEN 10
 #define SOCKS5_REQ6_LEN 22
+#define SOCKS5_UDP_HDR_LEN 10
+#define SOCKS5_UDP_HDR6_LEN 22
+#define SOCKS5_CMD_NOT_SUPPORTED 7
+#define DNAT_IP "192.0.2.53"
 
 static char client_rx[STREAM_SIZE];
 static uint8_t force_connect_in_progress;
 static int force_connect_error;
 static int force_socket_error;
+static int force_sendmsg_error;
 
 /* ******************************************************* */
 
@@ -82,6 +87,19 @@ int __wrap_socket(int domain, int type, int protocol) {
   }
 
   return __real_socket(domain, type, protocol);
+}
+
+/* ******************************************************* */
+
+ssize_t __real_sendmsg(int sock, const struct msghdr *msg, int flags);
+
+ssize_t __wrap_sendmsg(int sock, const struct msghdr *msg, int flags) {
+  if(force_sendmsg_error) {
+    errno = force_sendmsg_error;
+    return -1;
+  }
+
+  return __real_sendmsg(sock, msg, flags);
 }
 
 /* ******************************************************* */
@@ -1349,22 +1367,29 @@ static void test_ipv6_client_tcp_dnat_to_ipv4() {
 
 /* ******************************************************* */
 
-static void open_udp_server(test_ctx_t *ctx) {
+static int open_udp_socket(uint16_t *port) {
   struct sockaddr_in addr = {0};
   socklen_t addr_len = sizeof(addr);
 
   addr.sin_family = AF_INET;
   addr.sin_addr.s_addr = inet_addr(SERVER_IP);
 
-  ctx->server_sock = socket(AF_INET, SOCK_DGRAM, 0);
-  assert(ctx->server_sock >= 0);
+  int sock = socket(AF_INET, SOCK_DGRAM, 0);
+  assert(sock >= 0);
 
-  set_recv_timeout(ctx->server_sock);
+  set_recv_timeout(sock);
 
-  assert(bind(ctx->server_sock, (struct sockaddr*) &addr, sizeof(addr)) == 0);
-  assert(getsockname(ctx->server_sock, (struct sockaddr*) &addr, &addr_len) == 0);
+  assert(bind(sock, (struct sockaddr*) &addr, sizeof(addr)) == 0);
+  assert(getsockname(sock, (struct sockaddr*) &addr, &addr_len) == 0);
 
-  ctx->server_port = ntohs(addr.sin_port);
+  *port = ntohs(addr.sin_port);
+  return sock;
+}
+
+/* ******************************************************* */
+
+static void open_udp_server(test_ctx_t *ctx) {
+  ctx->server_sock = open_udp_socket(&ctx->server_port);
 }
 
 /* ******************************************************* */
@@ -1539,6 +1564,419 @@ static void test_ipv6_client_ipv4_socks5_proxy() {
 
 /* ******************************************************* */
 
+// The listening socket acts as the SOCKS5 proxy
+static void socks5_udp_proxy(test_ctx_t *ctx) {
+  zdtun_ip_t proxy_ip = {0};
+
+  proxy_ip.ip4 = inet_addr(SERVER_IP);
+  zdtun_set_socks5_proxy(ctx->tun, &proxy_ip, htons(ctx->server_port), 4);
+  zdtun_conn_proxy(create_client_conn(ctx, IPPROTO_UDP));
+}
+
+/* ******************************************************* */
+
+static void test_socks5_udp_to_scoped_addr_dropped() {
+  test_ctx_t ctx;
+
+  test_init_ipv6(&ctx);
+  assert(inet_pton(AF_INET6, "fe80::1", &ctx.server_ip.ip6) == 1);
+
+  // the closed connection is replaced by a new one on the next packet
+  for(int i = 1; i <= 2; i++) {
+    socks5_udp_proxy(&ctx);
+    client_send_udp(&ctx, stream, PAYLOAD_SIZE);
+    assert(ctx.num_closes == i);
+    assert(ctx.close_status == CONN_STATUS_UNREACHABLE);
+  }
+
+  test_teardown(&ctx);
+}
+
+/* ******************************************************* */
+
+// Accepts the SOCKS5 connection and replies to the UDP ASSOCIATE with the
+// given status and relay address
+static void socks5_udp_handshake(test_ctx_t *ctx, uint8_t status, const char *bnd_ip,
+        uint16_t relay_port, uint8_t split_reply) {
+  uint8_t rx[32];
+  const char srv_choice[] = {5, 0};
+  uint8_t reply[SOCKS5_REQ_LEN] = {5, status, 0, 1};
+  const uint8_t any_addr[6] = {0};
+  uint32_t bnd = inet_addr(bnd_ip);
+
+  accept_server_sock(ctx);
+
+  // Completes the connect, if in progress
+  poll_events(ctx);
+
+  assert(recv(ctx->server_sock, rx, sizeof(rx), 0) == 3);
+  assert(send(ctx->server_sock, srv_choice, sizeof(srv_choice), 0) == sizeof(srv_choice));
+  process_events(ctx);
+
+  // The client address is not known in advance
+  assert(recv(ctx->server_sock, rx, sizeof(rx), 0) == SOCKS5_REQ_LEN);
+  assert((rx[0] == 5) && (rx[1] == 3) && (rx[3] == 1));
+  assert(memcmp(rx + 4, any_addr, sizeof(any_addr)) == 0);
+
+  memcpy(reply + 4, &bnd, 4);
+  reply[8] = relay_port >> 8;
+  reply[9] = relay_port & 0xFF;
+
+  if(split_reply) {
+    // some proxies send the BND address separately
+    assert(send(ctx->server_sock, reply, 4, 0) == 4);
+    process_events(ctx);
+
+    assert(send(ctx->server_sock, reply + 4, sizeof(reply) - 4, 0) == sizeof(reply) - 4);
+  } else
+    assert(send(ctx->server_sock, reply, sizeof(reply), 0) == sizeof(reply));
+
+  process_events(ctx);
+}
+
+/* ******************************************************* */
+
+// Checks that the relay received the data, with a header addressed to dst_ip and dst_port
+static void relay_recv_dst(int relay_sock, struct sockaddr_in *from, uint8_t ipver,
+        const zdtun_ip_t *dst_ip, uint16_t dst_port, const char *data, int len) {
+  uint8_t rx[SOCKS5_UDP_HDR6_LEN + PAYLOAD_SIZE];
+  socklen_t from_len = sizeof(*from);
+  int ip_len = (ipver == 4) ? 4 : 16;
+  int hdr_len = (ipver == 4) ? SOCKS5_UDP_HDR_LEN : SOCKS5_UDP_HDR6_LEN;
+
+  assert(recvfrom(relay_sock, rx, sizeof(rx), 0, (struct sockaddr*) from, &from_len) == (hdr_len + len));
+
+  assert((rx[0] == 0) && (rx[1] == 0) && (rx[2] == 0));
+  assert(rx[3] == ((ipver == 4) ? 1 : 4));
+  assert(memcmp(rx + 4, dst_ip, ip_len) == 0);
+  assert(((rx[hdr_len - 2] << 8) | rx[hdr_len - 1]) == dst_port);
+  assert(memcmp(rx + hdr_len, data, len) == 0);
+}
+
+/* ******************************************************* */
+
+static void relay_recv(test_ctx_t *ctx, int relay_sock, struct sockaddr_in *from,
+        const char *data, int len) {
+  relay_recv_dst(relay_sock, from, ctx->ipver, &ctx->server_ip, ctx->server_port, data, len);
+}
+
+/* ******************************************************* */
+
+// Sends the data from the relay to zdtun, with a header from src_ip and src_port
+static void relay_send_src(int relay_sock, const struct sockaddr_in *to, uint8_t frag,
+        uint8_t ipver, const zdtun_ip_t *src_ip, uint16_t src_port, const char *data, int len) {
+  uint8_t tx[SOCKS5_UDP_HDR6_LEN + PAYLOAD_SIZE] = {0};
+  int ip_len = (ipver == 4) ? 4 : 16;
+  int hdr_len = (ipver == 4) ? SOCKS5_UDP_HDR_LEN : SOCKS5_UDP_HDR6_LEN;
+
+  tx[2] = frag;
+  tx[3] = (ipver == 4) ? 1 : 4;
+  memcpy(tx + 4, src_ip, ip_len);
+  tx[hdr_len - 2] = src_port >> 8;
+  tx[hdr_len - 1] = src_port & 0xFF;
+  memcpy(tx + hdr_len, data, len);
+
+  assert(sendto(relay_sock, tx, hdr_len + len, 0, (const struct sockaddr*) to, sizeof(*to)) == (hdr_len + len));
+}
+
+/* ******************************************************* */
+
+// Sends the data from the relay to zdtun, as if it was sent by the server
+static void relay_send(test_ctx_t *ctx, int relay_sock, const struct sockaddr_in *to,
+        uint8_t frag, const char *data, int len) {
+  relay_send_src(relay_sock, to, frag, ctx->ipver, &ctx->server_ip, ctx->server_port, data, len);
+}
+
+/* ******************************************************* */
+
+// Checks that the datagrams flow via the proxy, whose relay has the bnd_ip BND address
+// This works by simulating a SOCKS5 server
+static void assert_socks5_udp_works(test_ctx_t *ctx, const char *bnd_ip, uint8_t split_reply) {
+  struct sockaddr_in zdtun_addr;
+  uint16_t relay_port;
+  int relay_sock = open_udp_socket(&relay_port);
+
+  socks5_udp_proxy(ctx);
+
+  // Queued until the association is established
+  client_send_udp(ctx, stream, 100);
+  client_send_udp(ctx, stream + 100, 200);
+
+  // Simulate a SOCKS5 server handshake
+  socks5_udp_handshake(ctx, 0, bnd_ip, relay_port, split_reply);
+
+  relay_recv(ctx, relay_sock, &zdtun_addr, stream, 100);
+  relay_recv(ctx, relay_sock, &zdtun_addr, stream + 100, 200);
+
+  client_send_udp(ctx, stream + 300, 300);
+  relay_recv(ctx, relay_sock, &zdtun_addr, stream + 300, 300);
+
+  relay_send(ctx, relay_sock, &zdtun_addr, 0, stream, PAYLOAD_SIZE);
+  process_events(ctx);
+
+  assert(client_received_stream(ctx, PAYLOAD_SIZE));
+  assert(ctx->num_closes == 0);
+
+  close(relay_sock);
+}
+
+/* ******************************************************* */
+
+static void test_socks5_udp_associate() {
+  test_ctx_t ctx;
+
+  test_init(&ctx, on_send_client);
+  assert_socks5_udp_works(&ctx, SERVER_IP, 0);
+
+  test_teardown(&ctx);
+}
+
+/* ******************************************************* */
+
+// An unspecified BND.ADDR means that the relay has the address of the SOCKS5 proxy
+static void test_socks5_udp_split_reply_unspecified_bnd() {
+  test_ctx_t ctx;
+
+  test_init(&ctx, on_send_client);
+  assert_socks5_udp_works(&ctx, "0.0.0.0", 1);
+
+  test_teardown(&ctx);
+}
+
+/* ******************************************************* */
+
+static void test_ipv6_client_ipv4_socks5_udp() {
+  test_ctx_t ctx;
+
+  test_init_ipv6(&ctx);
+  assert_socks5_udp_works(&ctx, SERVER_IP, 0);
+
+  test_teardown(&ctx);
+}
+
+/* ******************************************************* */
+
+static void test_socks5_udp_associate_refused() {
+  test_ctx_t ctx;
+
+  test_init(&ctx, on_send_client);
+  socks5_udp_proxy(&ctx);
+
+  client_send_udp(&ctx, stream, PAYLOAD_SIZE);
+  socks5_udp_handshake(&ctx, SOCKS5_CMD_NOT_SUPPORTED, SERVER_IP, 0, 0);
+
+  assert(ctx.num_closes == 1);
+  assert(ctx.close_status == CONN_STATUS_SOCKS5_ERROR);
+  assert(ctx.rx_len == 0);
+
+  test_teardown(&ctx);
+}
+
+/* ******************************************************* */
+
+// The UDP association terminates with the TCP control connection (RFC 1928 7)
+static void test_socks5_udp_closed_with_tcp_connection() {
+  test_ctx_t ctx;
+  struct sockaddr_in zdtun_addr;
+  uint16_t relay_port;
+  int relay_sock = open_udp_socket(&relay_port);
+
+  test_init(&ctx, on_send_client);
+  socks5_udp_proxy(&ctx);
+
+  client_send_udp(&ctx, stream, PAYLOAD_SIZE);
+  socks5_udp_handshake(&ctx, 0, SERVER_IP, relay_port, 0);
+  relay_recv(&ctx, relay_sock, &zdtun_addr, stream, PAYLOAD_SIZE);
+
+  close_server_socket(&ctx);
+
+  assert(ctx.num_closes == 1);
+  assert(ctx.close_status == CONN_STATUS_CLOSED);
+
+  close(relay_sock);
+  test_teardown(&ctx);
+}
+
+/* ******************************************************* */
+
+// Fragments from the relay are not supported by zdtun, so they must be dropped (RFC 1928)
+static void test_socks5_udp_fragment_dropped() {
+  test_ctx_t ctx;
+  struct sockaddr_in zdtun_addr;
+  uint16_t relay_port;
+  int relay_sock = open_udp_socket(&relay_port);
+
+  test_init(&ctx, on_send_client);
+  socks5_udp_proxy(&ctx);
+
+  client_send_udp(&ctx, stream, PAYLOAD_SIZE);
+  socks5_udp_handshake(&ctx, 0, SERVER_IP, relay_port, 0);
+  relay_recv(&ctx, relay_sock, &zdtun_addr, stream, PAYLOAD_SIZE);
+
+  relay_send(&ctx, relay_sock, &zdtun_addr, 1 /* fragment */, stream + PAYLOAD_SIZE, PAYLOAD_SIZE);
+  process_events(&ctx);
+
+  assert(ctx.rx_len == 0);
+  assert(ctx.num_closes == 0);
+
+  relay_send(&ctx, relay_sock, &zdtun_addr, 0, stream, PAYLOAD_SIZE);
+  process_events(&ctx);
+
+  assert(client_received_stream(&ctx, PAYLOAD_SIZE));
+
+  close(relay_sock);
+  test_teardown(&ctx);
+}
+
+/* ******************************************************* */
+
+// A relay may forward the datagrams of any remote host, which must not be
+// delivered to the client as sent by the server
+static void test_socks5_udp_unexpected_source_dropped() {
+  test_ctx_t ctx;
+  struct sockaddr_in zdtun_addr;
+  zdtun_ip_t other_ip = {0};
+  uint16_t relay_port;
+  int relay_sock = open_udp_socket(&relay_port);
+
+  test_init(&ctx, on_send_client);
+  socks5_udp_proxy(&ctx);
+
+  client_send_udp(&ctx, stream, PAYLOAD_SIZE);
+  socks5_udp_handshake(&ctx, 0, SERVER_IP, relay_port, 0);
+  relay_recv(&ctx, relay_sock, &zdtun_addr, stream, PAYLOAD_SIZE);
+
+  other_ip.ip4 = inet_addr(DNAT_IP);
+  relay_send_src(relay_sock, &zdtun_addr, 0, 4, &other_ip, ctx.server_port, stream, PAYLOAD_SIZE);
+  process_events(&ctx);
+
+  relay_send_src(relay_sock, &zdtun_addr, 0, 4, &ctx.server_ip, ctx.server_port + 1, stream, PAYLOAD_SIZE);
+  process_events(&ctx);
+
+  assert(ctx.rx_len == 0);
+  assert(ctx.num_closes == 0);
+
+  relay_send(&ctx, relay_sock, &zdtun_addr, 0, stream, PAYLOAD_SIZE);
+  process_events(&ctx);
+
+  assert(client_received_stream(&ctx, PAYLOAD_SIZE));
+
+  close(relay_sock);
+  test_teardown(&ctx);
+}
+
+/* ******************************************************* */
+
+// Relays using a dual-stack socket may report an IPv4 source as IPv4-mapped IPv6
+static void test_socks5_udp_ipv4_mapped_source() {
+  test_ctx_t ctx;
+  struct sockaddr_in zdtun_addr;
+  zdtun_ip_t mapped_ip = {0};
+  uint16_t relay_port;
+  int relay_sock = open_udp_socket(&relay_port);
+
+  test_init(&ctx, on_send_client);
+  socks5_udp_proxy(&ctx);
+
+  client_send_udp(&ctx, stream, PAYLOAD_SIZE);
+  socks5_udp_handshake(&ctx, 0, SERVER_IP, relay_port, 0);
+  relay_recv(&ctx, relay_sock, &zdtun_addr, stream, PAYLOAD_SIZE);
+
+  mapped_ip.ip6.s6_addr[10] = 0xff;
+  mapped_ip.ip6.s6_addr[11] = 0xff;
+  *(uint32_t*) &mapped_ip.ip6.s6_addr[12] = inet_addr(DNAT_IP);
+  relay_send_src(relay_sock, &zdtun_addr, 0, 6, &mapped_ip, ctx.server_port, stream, PAYLOAD_SIZE);
+  process_events(&ctx);
+
+  // different source, must be dropped
+  assert(ctx.rx_len == 0);
+  assert(ctx.num_closes == 0);
+
+  memcpy(&mapped_ip.ip6.s6_addr[12], &ctx.server_ip.ip4, 4);
+  relay_send_src(relay_sock, &zdtun_addr, 0, 6, &mapped_ip, ctx.server_port, stream, PAYLOAD_SIZE);
+  process_events(&ctx);
+
+  // same IPv4-mapped address, must be accepted
+  assert(client_received_stream(&ctx, PAYLOAD_SIZE));
+
+  close(relay_sock);
+  test_teardown(&ctx);
+}
+
+/* ******************************************************* */
+
+// With a DNATed connection + SOCKS5 proxy, check that packets are sent to
+// the SOCKS5 proxy and still DNATed to the specified destination
+static void test_ipv6_client_socks5_udp_dnat_to_ipv4() {
+  test_ctx_t ctx;
+  struct sockaddr_in zdtun_addr;
+  zdtun_ip_t dnat_ip = {0};
+  uint16_t relay_port;
+  int relay_sock = open_udp_socket(&relay_port);
+
+  test_init_ipv6(&ctx);
+  socks5_udp_proxy(&ctx);
+
+  dnat_ip.ip4 = inet_addr(DNAT_IP);
+  zdtun_conn_dnat(create_client_conn(&ctx, IPPROTO_UDP), &dnat_ip, htons(53), 4);
+
+  client_send_udp(&ctx, stream, PAYLOAD_SIZE);
+  socks5_udp_handshake(&ctx, 0, SERVER_IP, relay_port, 0);
+  relay_recv_dst(relay_sock, &zdtun_addr, 4, &dnat_ip, 53, stream, PAYLOAD_SIZE);
+
+  relay_send_src(relay_sock, &zdtun_addr, 0, 4, &dnat_ip, 53, stream, PAYLOAD_SIZE);
+  process_events(&ctx);
+
+  assert(client_received_stream(&ctx, PAYLOAD_SIZE));
+  assert(ctx.num_closes == 0);
+
+  close(relay_sock);
+  test_teardown(&ctx);
+}
+
+/* ******************************************************* */
+
+// The dropped queries get no reply, so they must not keep the connection open
+static void test_socks5_udp_dropped_dns_query_not_pending() {
+  test_ctx_t ctx;
+  struct sockaddr_in zdtun_addr;
+  zdtun_ip_t proxy_ip = {0};
+  const char query[32] = {0};
+  const char reply[32] = {0, 0, (char) 0x80, (char) 0x80}; // QR and RA flags
+  uint16_t relay_port;
+  int relay_sock = open_udp_socket(&relay_port);
+
+  test_init(&ctx, on_send_client);
+
+  proxy_ip.ip4 = inet_addr(SERVER_IP);
+  zdtun_set_socks5_proxy(ctx.tun, &proxy_ip, htons(ctx.server_port), 4);
+  ctx.server_port = 53;
+  zdtun_conn_proxy(create_client_conn(&ctx, IPPROTO_UDP));
+
+  // The first query is dropped while flushing the queue, the second one when forwarded
+  force_sendmsg_error = EMSGSIZE;
+  client_send_udp(&ctx, query, sizeof(query));
+  socks5_udp_handshake(&ctx, 0, SERVER_IP, relay_port, 0);
+  client_send_udp(&ctx, query, sizeof(query));
+  force_sendmsg_error = 0;
+
+  client_send_udp(&ctx, query, sizeof(query));
+  relay_recv(&ctx, relay_sock, &zdtun_addr, query, sizeof(query));
+  assert(ctx.num_closes == 0);
+
+  relay_send(&ctx, relay_sock, &zdtun_addr, 0, reply, sizeof(reply));
+  process_events(&ctx);
+
+  assert(ctx.rx_len == sizeof(reply));
+  assert(ctx.num_closes == 1);
+  assert(ctx.close_status == CONN_STATUS_CLOSED);
+
+  close(relay_sock);
+  test_teardown(&ctx);
+}
+
+/* ******************************************************* */
+
 static const test_t tests[] = {
   {"large_mss_clamped_to_mtu", test_large_mss_clamped_to_mtu},
   {"mss_clamped_to_configured_mtu", test_mss_clamped_to_configured_mtu},
@@ -1580,6 +2018,17 @@ static const test_t tests[] = {
   {"ipv6_udp_zero_checksum_not_sent", test_ipv6_udp_zero_checksum_not_sent},
   {"ipv6_udp_to_scoped_addr_dropped", test_ipv6_udp_to_scoped_addr_dropped},
   {"ipv6_client_ipv4_socks5_proxy", test_ipv6_client_ipv4_socks5_proxy},
+  {"socks5_udp_associate", test_socks5_udp_associate},
+  {"socks5_udp_split_reply_unspecified_bnd", test_socks5_udp_split_reply_unspecified_bnd},
+  {"ipv6_client_ipv4_socks5_udp", test_ipv6_client_ipv4_socks5_udp},
+  {"socks5_udp_to_scoped_addr_dropped", test_socks5_udp_to_scoped_addr_dropped},
+  {"socks5_udp_associate_refused", test_socks5_udp_associate_refused},
+  {"socks5_udp_closed_with_tcp_connection", test_socks5_udp_closed_with_tcp_connection},
+  {"socks5_udp_fragment_dropped", test_socks5_udp_fragment_dropped},
+  {"socks5_udp_unexpected_source_dropped", test_socks5_udp_unexpected_source_dropped},
+  {"socks5_udp_ipv4_mapped_source", test_socks5_udp_ipv4_mapped_source},
+  {"ipv6_client_socks5_udp_dnat_to_ipv4", test_ipv6_client_socks5_udp_dnat_to_ipv4},
+  {"socks5_udp_dropped_dns_query_not_pending", test_socks5_udp_dropped_dns_query_not_pending},
 };
 
 /* ******************************************************* */
