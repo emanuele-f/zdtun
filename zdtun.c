@@ -24,6 +24,7 @@
 #include "zdtun.h"
 #include "utils.h"
 #include "socks5.h"
+#include "dns_tcp.h"
 #include "third_party/uthash.h"
 #include "third_party/net_headers.h"
 
@@ -134,7 +135,7 @@ typedef struct zdtun_conn {
       };
     } tcp;
 
-    // Only used with SOCKS5, where conn->sock is the TCP control connection
+    // Only used with SOCKS5, where conn->sock is the TCP connection to the proxy
     struct {
       socket_t relay_sock;     // the UDP socket to the proxy relay
       udp_data_t *tx_queue;    // client datagrams to send once the association is established
@@ -142,6 +143,13 @@ typedef struct zdtun_conn {
       uint8_t relay_reserved;
       uint8_t relay_ipver;
       uint8_t relay_bnd[18];   // BND.ADDR and BND.PORT of the UDP ASSOCIATE reply
+
+      // DNS over TCP, see zdtun_conn_proxy_dns_over_tcp
+      uint8_t dns_over_tcp;
+      uint16_t dns_max_reply;  // max size of the UDP replies accepted by the client
+      uint16_t dns_rx_len;     // size of the DNS message being received
+      uint16_t dns_rx_sofar;   // received bytes of dns_rx_len, or of dns_rx_buf if allocated
+      char *dns_rx_buf;
     } udp;
   };
 
@@ -441,6 +449,14 @@ uint8_t zdtun_conn_proxy(zdtun_conn_t *conn) {
   }
 
   return 0;
+}
+
+uint8_t zdtun_conn_proxy_dns_over_tcp(zdtun_conn_t *conn) {
+  if((conn->tuple.ipproto != IPPROTO_UDP) || !zdtun_conn_proxy(conn))
+    return 0;
+
+  conn->udp.dns_over_tcp = 1;
+  return 1;
 }
 
 void zdtun_conn_dnat(zdtun_conn_t *conn, const zdtun_ip_t *proxy_ip, uint16_t proxy_port, uint8_t ipver) {
@@ -746,6 +762,9 @@ void zdtun_conn_close(zdtun_t *tun, zdtun_conn_t *conn, zdtun_conn_status_t stat
 
     release_relay_socket(tun, conn);
     free_udp_queue(conn);
+
+    free(conn->udp.dns_rx_buf);
+    conn->udp.dns_rx_buf = NULL;
   }
 
   // Must be set before sending the RST, as a send_client failure closes the connection again
@@ -934,6 +953,30 @@ zdtun_conn_t* zdtun_lookup(zdtun_t *tun, const zdtun_5tuple_t *tuple, uint8_t cr
   }
 
   return conn;
+}
+
+/* ******************************************************* */
+
+// Sends the header and the data in a single message, without copies
+static int send_with_header(socket_t sock, const void *hdr, int hdr_len, const char *data, uint16_t len, int flags) {
+#ifdef WIN32
+  WSABUF bufs[2] = {
+    {.len = hdr_len, .buf = (char*) hdr},
+    {.len = len, .buf = (char*) data},
+  };
+  DWORD sent;
+  int rv = WSASend(sock, bufs, 2, &sent, 0, NULL, NULL);
+
+  return (rv == SOCKET_ERROR) ? rv : (int) sent;
+#else
+  struct iovec iov[2] = {
+    {.iov_base = (void*) hdr, .iov_len = hdr_len},
+    {.iov_base = (void*) data, .iov_len = len},
+  };
+  struct msghdr msg = {.msg_iov = iov, .msg_iovlen = 2};
+
+  return sendmsg(sock, &msg, flags);
+#endif
 }
 
 /* ******************************************************* */
@@ -2402,3 +2445,4 @@ const char* zdtun_conn_status2str(zdtun_conn_status_t status) {
 }
 
 #include "socks5.c"
+#include "dns_tcp.c"

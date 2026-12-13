@@ -141,7 +141,7 @@ static int socks5_req(zdtun_t *tun, zdtun_conn_t *conn) {
   p = req;
   (*p++) = 5; // ver
 
-  if(conn->tuple.ipproto == IPPROTO_UDP) {
+  if((conn->tuple.ipproto == IPPROTO_UDP) && !conn->udp.dns_over_tcp) {
     (*p++) = 3; // cmd: UDP port association
     (*p++) = 0; // reserved
 
@@ -295,24 +295,7 @@ static int send_socks5_udp(zdtun_t *tun, zdtun_conn_t *conn, const char *data, u
   (*p++) = 0; // fragment number: standalone datagram
   p += socks5_put_dst(conn, p);
 
-  // send the header and the data without copies
-#ifdef WIN32
-  WSABUF bufs[2] = {
-    {.len = p - hdr, .buf = (char*) hdr},
-    {.len = len, .buf = (char*) data},
-  };
-  DWORD sent;
-  int rv = WSASend(conn->udp.relay_sock, bufs, 2, &sent, 0, NULL, NULL);
-#else
-  struct iovec iov[2] = {
-    {.iov_base = hdr, .iov_len = p - hdr},
-    {.iov_base = (void*) data, .iov_len = len},
-  };
-  struct msghdr msg = {.msg_iov = iov, .msg_iovlen = 2};
-  int rv = sendmsg(conn->udp.relay_sock, &msg, 0);
-#endif
-
-  if(rv < 0) {
+  if(send_with_header(conn->udp.relay_sock, hdr, p - hdr, data, len, 0) < 0) {
     // Reported after an ICMP fragmentation needed, only this datagram is lost
     if(socket_errno == socket_msg_size) {
       debug("SOCKS5 UDP datagram too big, dropping");
@@ -326,6 +309,13 @@ static int send_socks5_udp(zdtun_t *tun, zdtun_conn_t *conn, const char *data, u
   check_dns_request(conn, data, len);
 
   return 0;
+}
+
+/* ******************************************************* */
+
+static int send_proxied_udp(zdtun_t *tun, zdtun_conn_t *conn, const char *data, uint16_t len) {
+  return conn->udp.dns_over_tcp ? send_dns_over_tcp(tun, conn, data, len) :
+    send_socks5_udp(tun, conn, data, len);
 }
 
 /* ******************************************************* */
@@ -366,7 +356,7 @@ int handle_socks5_udp_fwd(zdtun_t *tun, const zdtun_pkt_t *pkt, zdtun_conn_t *co
     int family = (tun->socks5.ipver == 4) ? PF_INET : PF_INET6;
     int rv;
 
-    debug("Allocating new SOCKS5 UDP association for port %d", ntohs(conn->tuple.src_port));
+    debug("Allocating new SOCKS5 connection for UDP port %d", ntohs(conn->tuple.src_port));
 
     // protocol 0, so that it is not accounted as a TCP connection
     socket_t sock = open_socket(tun, family, SOCK_STREAM, 0);
@@ -379,9 +369,16 @@ int handle_socks5_udp_fwd(zdtun_t *tun, const zdtun_pkt_t *pkt, zdtun_conn_t *co
 
     conn->sock = sock;
 
-    // The relay socket is opened later, so its socket must not be taken by other connections
-    conn->udp.relay_reserved = 1;
-    tun->reserved_sockets++;
+    if(conn->udp.dns_over_tcp) {
+      // Send subsequent DNS queries without waiting for the server ACK
+      int val = 1;
+      if(setsockopt(sock, SOL_TCP, TCP_NODELAY, &val, sizeof(val)) < 0)
+        error("setsockopt TCP_NODELAY failed");
+    } else {
+      // The relay socket is opened later, so its socket must not be taken by other connections
+      conn->udp.relay_reserved = 1;
+      tun->reserved_sockets++;
+    }
 
     if((rv = connect_tcp_socket(tun, conn)) != 0)
       return rv;
@@ -402,7 +399,27 @@ int handle_socks5_udp_fwd(zdtun_t *tun, const zdtun_pkt_t *pkt, zdtun_conn_t *co
     return enqueue_socks5_udp(tun, conn, pkt->l7, pkt->l7_len);
   }
 
-  send_socks5_udp(tun, conn, pkt->l7, pkt->l7_len);
+  send_proxied_udp(tun, conn, pkt->l7, pkt->l7_len);
+
+  return 0;
+}
+
+/* ******************************************************* */
+
+static int flush_udp_queue(zdtun_t *tun, zdtun_conn_t *conn) {
+  while(conn->udp.tx_queue) {
+    udp_data_t *item = conn->udp.tx_queue;
+    int rv;
+
+    conn->udp.tx_queue = item->next;
+    conn->udp.tx_queue_len--;
+
+    rv = send_proxied_udp(tun, conn, item->data, item->len);
+    free(item);
+
+    if(rv != 0)
+      return rv;
+  }
 
   return 0;
 }
@@ -443,21 +460,7 @@ static int socks5_udp_established(zdtun_t *tun, zdtun_conn_t *conn) {
   if(connect(sock, (struct sockaddr *) &relay_addr, addrlen) == SOCKET_ERROR)
     return close_with_socket_error(tun, conn, "SOCKS5 UDP connect");
 
-  while(conn->udp.tx_queue) {
-    udp_data_t *item = conn->udp.tx_queue;
-    int rv;
-
-    conn->udp.tx_queue = item->next;
-    conn->udp.tx_queue_len--;
-
-    rv = send_socks5_udp(tun, conn, item->data, item->len);
-    free(item);
-
-    if(rv != 0)
-      return rv;
-  }
-
-  return 0;
+  return flush_udp_queue(tun, conn);
 }
 
 /* ******************************************************* */
@@ -488,7 +491,7 @@ static int handle_socks5_udp_ctrl(zdtun_t *tun, zdtun_conn_t *conn) {
   if((rv != 0) || (conn->socks5_status != SOCKS5_ESTABLISHED))
     return rv;
 
-  return socks5_udp_established(tun, conn);
+  return conn->udp.dns_over_tcp ? flush_udp_queue(tun, conn) : socks5_udp_established(tun, conn);
 }
 
 /* ******************************************************* */
@@ -579,6 +582,9 @@ int handle_socks5_udp_fd(zdtun_t *tun, zdtun_conn_t *conn, const fd_set *rd_fds,
     return FD_ISSET(conn->sock, wr_fds) ? handle_tcp_connect_async(tun, conn) : 0;
 
   if(FD_ISSET(conn->sock, rd_fds)) {
+    if(conn->udp.dns_over_tcp && !socks5_in_progress(conn))
+      return handle_dns_over_tcp_reply(tun, conn);
+
     rv = handle_socks5_udp_ctrl(tun, conn);
 
     if((rv != 0) || (conn->status >= CONN_STATUS_CLOSED))

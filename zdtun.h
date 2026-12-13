@@ -513,6 +513,12 @@ void zdtun_conn_set_userdata(zdtun_conn_t *conn, void *userdata);
 uint8_t zdtun_conn_proxy(zdtun_conn_t *conn);
 
 /*
+ * Proxify a UDP DNS connection via SOCKS5, sending the DNS query over TCP.
+ * Must be called before the first packet is forwarded.
+ */
+uint8_t zdtun_conn_proxy_dns_over_tcp(zdtun_conn_t *conn);
+
+/*
  * Redirect the connection to the specified destination. If the connection is
  * also proxied, the proxy is asked to connect to such destination.
  */

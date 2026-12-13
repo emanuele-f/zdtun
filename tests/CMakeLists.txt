@@ -134,6 +134,14 @@ set(STACK_TESTS
   socks5_udp_ipv4_mapped_source
   ipv6_client_socks5_udp_dnat_to_ipv4
   socks5_udp_dropped_dns_query_not_pending
+  socks5_dns_over_tcp
+  socks5_dns_over_tcp_split_reply
+  ipv6_client_socks5_dns_over_tcp_dnat_to_ipv4
+  socks5_dns_over_tcp_big_reply_truncated
+  socks5_dns_over_tcp_edns_size_honored
+  socks5_dns_over_tcp_refused
+  socks5_dns_over_tcp_server_close
+  socks5_dns_over_tcp_invalid_messages
 )
 
 foreach(TEST_NAME ${STACK_TESTS})

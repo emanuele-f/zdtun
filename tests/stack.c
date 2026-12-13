@@ -48,6 +48,8 @@
 #define SOCKS5_UDP_HDR6_LEN 22
 #define SOCKS5_CMD_NOT_SUPPORTED 7
 #define DNAT_IP "192.0.2.53"
+#define DNS_HDR_LEN 12
+#define DNS_MAX_QUERY_LEN 64
 
 static char client_rx[STREAM_SIZE];
 static uint8_t force_connect_in_progress;
@@ -1977,6 +1979,348 @@ static void test_socks5_udp_dropped_dns_query_not_pending() {
 
 /* ******************************************************* */
 
+// Creates a client DNS connection, to be converted to TCP via the SOCKS5 proxy
+static void socks5_dns_over_tcp_proxy(test_ctx_t *ctx) {
+  zdtun_ip_t proxy_ip = {0};
+
+  proxy_ip.ip4 = inet_addr(SERVER_IP);
+  zdtun_set_socks5_proxy(ctx->tun, &proxy_ip, htons(ctx->server_port), 4);
+  ctx->server_port = 53;
+  assert(zdtun_conn_proxy_dns_over_tcp(create_client_conn(ctx, IPPROTO_UDP)) == 1);
+}
+
+/* ******************************************************* */
+
+// Accepts the SOCKS5 connection and replies to the CONNECT to the given DNS server
+static void socks5_dns_over_tcp_handshake(test_ctx_t *ctx, uint8_t status, const char *dns_ip) {
+  uint8_t rx[32];
+  const char srv_choice[] = {5, 0};
+  const uint8_t reply[SOCKS5_REQ_LEN] = {5, status, 0, 1};
+  uint8_t connect_req[SOCKS5_REQ_LEN] = {5, 1, 0, 1, 0, 0, 0, 0, 0, 53};
+  uint32_t ip = inet_addr(dns_ip);
+
+  memcpy(connect_req + 4, &ip, 4);
+
+  accept_server_sock(ctx);
+  poll_events(ctx);
+
+  assert(recv(ctx->server_sock, rx, sizeof(rx), 0) == 3);
+  assert(send(ctx->server_sock, srv_choice, sizeof(srv_choice), 0) == sizeof(srv_choice));
+  process_events(ctx);
+
+  assert(recv(ctx->server_sock, rx, sizeof(rx), 0) == SOCKS5_REQ_LEN);
+  assert(memcmp(rx, connect_req, sizeof(connect_req)) == 0);
+
+  assert(send(ctx->server_sock, reply, sizeof(reply), 0) == sizeof(reply));
+  process_events(ctx);
+}
+
+/* ******************************************************* */
+
+// Builds an A query for "a.b". With edns_size > 0, the EDNS OPT record is added
+static int build_dns_query(uint8_t *buf, uint8_t id, uint16_t edns_size) {
+  const uint8_t question[] = {1, 'a', 1, 'b', 0, 0, 1, 0, 1};
+  int len = DNS_HDR_LEN + sizeof(question);
+
+  memset(buf, 0, DNS_MAX_QUERY_LEN);
+  buf[1] = id;
+  buf[2] = 1; // RD flag
+  buf[5] = 1; // questions
+  memcpy(buf + DNS_HDR_LEN, question, sizeof(question));
+
+  if(edns_size > 0) {
+    buf[11] = 1; // additional records
+    buf[len + 2] = 41;
+    buf[len + 3] = edns_size >> 8;
+    buf[len + 4] = edns_size & 0xFF;
+    len += 11;
+  }
+
+  return len;
+}
+
+/* ******************************************************* */
+
+static void server_recv_dns_query(test_ctx_t *ctx, const uint8_t *query, int len) {
+  uint8_t rx[2 + DNS_MAX_QUERY_LEN];
+
+  assert(recv(ctx->server_sock, rx, 2 + len, MSG_WAITALL) == (2 + len));
+  assert(((rx[0] << 8) | rx[1]) == len);
+  assert(memcmp(rx + 2, query, len) == 0);
+}
+
+/* ******************************************************* */
+
+// Builds a reply to the query, preceded by its size, padded with dummy data
+static void build_dns_reply(uint8_t *buf, const uint8_t *query, int query_len, int reply_len) {
+  buf[0] = reply_len >> 8;
+  buf[1] = reply_len & 0xFF;
+  memset(buf + 2, 0x55, reply_len);
+  memcpy(buf + 2, query, query_len);
+  buf[4] |= 0x80; // QR flag
+  buf[9] = 1;     // answers
+}
+
+/* ******************************************************* */
+
+// The size of a DNS message and its payload are received with separate reads
+static void process_all_events(test_ctx_t *ctx) {
+  fd_set rd_fds;
+  fd_set wr_fds;
+  int max_fd = 0;
+
+  while(1) {
+    struct timeval timeout = {0};
+
+    zdtun_fds(ctx->tun, &max_fd, &rd_fds, &wr_fds);
+
+    if(select(max_fd + 1, &rd_fds, &wr_fds, NULL, &timeout) <= 0)
+      break;
+
+    zdtun_handle_fd(ctx->tun, &rd_fds, &wr_fds);
+  }
+}
+
+/* ******************************************************* */
+
+// Sends the data from the server in chunks, processing the events after each one
+static void server_send_chunks(test_ctx_t *ctx, const uint8_t *data, int len, int chunk_size) {
+  int val = 1;
+
+  // Nagle would delay the small chunks
+  assert(setsockopt(ctx->server_sock, SOL_TCP, TCP_NODELAY, &val, sizeof(val)) == 0);
+
+  for(int sofar = 0; sofar < len; sofar += chunk_size) {
+    int to_send = min(chunk_size, len - sofar);
+
+    assert(send(ctx->server_sock, data + sofar, to_send, 0) == to_send);
+    process_all_events(ctx);
+  }
+}
+
+/* ******************************************************* */
+
+static void test_socks5_dns_over_tcp() {
+  test_ctx_t ctx;
+  uint8_t query1[DNS_MAX_QUERY_LEN], query2[DNS_MAX_QUERY_LEN];
+  uint8_t replies[2 * (2 + 100)];
+
+  test_init(&ctx, on_send_client);
+  socks5_dns_over_tcp_proxy(&ctx);
+
+  // The first query is queued until the connection is established
+  int len1 = build_dns_query(query1, 1, 0);
+  int len2 = build_dns_query(query2, 2, 0);
+  client_send_udp(&ctx, (char*) query1, len1);
+  socks5_dns_over_tcp_handshake(&ctx, 0, SERVER_IP);
+  client_send_udp(&ctx, (char*) query2, len2);
+
+  server_recv_dns_query(&ctx, query1, len1);
+  server_recv_dns_query(&ctx, query2, len2);
+
+  // Both replies in the same segment
+  build_dns_reply(replies, query1, len1, 100);
+  build_dns_reply(replies + 102, query2, len2, 100);
+  server_send_chunks(&ctx, replies, sizeof(replies), sizeof(replies));
+
+  assert(ctx.rx_len == 200);
+  assert(memcmp(client_rx, replies + 2, 100) == 0);
+  assert(memcmp(client_rx + 100, replies + 104, 100) == 0);
+  assert(ctx.num_closes == 1);
+  assert(ctx.close_status == CONN_STATUS_CLOSED);
+
+  test_teardown(&ctx);
+}
+
+/* ******************************************************* */
+
+static void test_socks5_dns_over_tcp_split_reply() {
+  test_ctx_t ctx;
+  uint8_t query[DNS_MAX_QUERY_LEN];
+  uint8_t reply[2 + 50];
+
+  test_init(&ctx, on_send_client);
+  socks5_dns_over_tcp_proxy(&ctx);
+
+  int len = build_dns_query(query, 1, 0);
+  client_send_udp(&ctx, (char*) query, len);
+  socks5_dns_over_tcp_handshake(&ctx, 0, SERVER_IP);
+  server_recv_dns_query(&ctx, query, len);
+
+  build_dns_reply(reply, query, len, 50);
+  server_send_chunks(&ctx, reply, sizeof(reply) - 1, 1);
+  assert(ctx.rx_len == 0);
+
+  server_send_chunks(&ctx, reply + sizeof(reply) - 1, 1, 1);
+  assert(ctx.rx_len == 50);
+  assert(memcmp(client_rx, reply + 2, 50) == 0);
+
+  test_teardown(&ctx);
+}
+
+/* ******************************************************* */
+
+// The client DNS server is replaced by the DNAT one, as done with a virtual DNS server
+static void test_ipv6_client_socks5_dns_over_tcp_dnat_to_ipv4() {
+  test_ctx_t ctx;
+  zdtun_ip_t dnat_ip = {0};
+  uint8_t query[DNS_MAX_QUERY_LEN];
+  uint8_t reply[2 + 100];
+
+  test_init_ipv6(&ctx);
+  socks5_dns_over_tcp_proxy(&ctx);
+
+  dnat_ip.ip4 = inet_addr(DNAT_IP);
+  zdtun_conn_dnat(create_client_conn(&ctx, IPPROTO_UDP), &dnat_ip, htons(53), 4);
+
+  int len = build_dns_query(query, 1, 0);
+  client_send_udp(&ctx, (char*) query, len);
+  socks5_dns_over_tcp_handshake(&ctx, 0, DNAT_IP);
+  server_recv_dns_query(&ctx, query, len);
+
+  build_dns_reply(reply, query, len, 100);
+  server_send_chunks(&ctx, reply, sizeof(reply), sizeof(reply));
+
+  assert(ctx.rx_len == 100);
+  assert(memcmp(client_rx, reply + 2, 100) == 0);
+
+  test_teardown(&ctx);
+}
+
+/* ******************************************************* */
+
+// Sends a query with the given EDNS size, whose reply has reply_len bytes
+static void dns_over_tcp_query(test_ctx_t *ctx, uint16_t edns_size, int reply_len) {
+  uint8_t query[DNS_MAX_QUERY_LEN];
+  uint8_t *reply = malloc(2 + reply_len);
+  assert(reply);
+
+  socks5_dns_over_tcp_proxy(ctx);
+
+  int len = build_dns_query(query, 1, edns_size);
+  client_send_udp(ctx, (char*) query, len);
+  socks5_dns_over_tcp_handshake(ctx, 0, SERVER_IP);
+  server_recv_dns_query(ctx, query, len);
+
+  build_dns_reply(reply, query, len, reply_len);
+  server_send_chunks(ctx, reply, 2 + reply_len, 2 + reply_len);
+
+  free(reply);
+}
+
+/* ******************************************************* */
+
+// A reply which exceeds the size accepted by the client must be truncated, with the TC flag set
+static void test_socks5_dns_over_tcp_big_reply_truncated() {
+  test_ctx_t ctx;
+  uint8_t query[DNS_MAX_QUERY_LEN];
+  int question_end = build_dns_query(query, 1, 0);
+  const uint16_t edns_sizes[] = {0, 100 /* lower than the minimum */, 1232};
+  const int reply_sizes[] = {513, 513, 1233};
+
+  for(int i = 0; i < 3; i++) {
+    test_init(&ctx, on_send_client);
+    dns_over_tcp_query(&ctx, edns_sizes[i], reply_sizes[i]);
+
+    assert(ctx.rx_len == question_end);
+    assert((uint8_t) client_rx[2] == (0x80 /* QR */ | 0x02 /* TC */ | 0x01 /* RD */));
+    assert((client_rx[5] == 1) && (client_rx[7] == 0) && (client_rx[11] == 0));
+    assert(memcmp(client_rx + DNS_HDR_LEN, query + DNS_HDR_LEN, question_end - DNS_HDR_LEN) == 0);
+    assert(ctx.num_closes == 1);
+
+    test_teardown(&ctx);
+  }
+}
+
+/* ******************************************************* */
+
+static void test_socks5_dns_over_tcp_edns_size_honored() {
+  test_ctx_t ctx;
+
+  test_init(&ctx, on_send_client);
+  dns_over_tcp_query(&ctx, 1232, 1232);
+
+  assert(ctx.rx_len == 1232);
+  assert((client_rx[2] & 0x02) == 0);
+
+  test_teardown(&ctx);
+}
+
+/* ******************************************************* */
+
+static void test_socks5_dns_over_tcp_refused() {
+  test_ctx_t ctx;
+  uint8_t query[DNS_MAX_QUERY_LEN];
+
+  test_init(&ctx, on_send_client);
+  socks5_dns_over_tcp_proxy(&ctx);
+
+  client_send_udp(&ctx, (char*) query, build_dns_query(query, 1, 0));
+  socks5_dns_over_tcp_handshake(&ctx, SOCKS5_CMD_NOT_SUPPORTED, SERVER_IP);
+
+  assert(ctx.rx_len == 0);
+  assert(ctx.num_closes == 1);
+  assert(ctx.close_status == CONN_STATUS_SOCKS5_ERROR);
+
+  test_teardown(&ctx);
+}
+
+/* ******************************************************* */
+
+static void test_socks5_dns_over_tcp_server_close() {
+  test_ctx_t ctx;
+  uint8_t query[DNS_MAX_QUERY_LEN];
+  uint8_t reply[2 + 100];
+
+  test_init(&ctx, on_send_client);
+  socks5_dns_over_tcp_proxy(&ctx);
+
+  int len = build_dns_query(query, 1, 0);
+  client_send_udp(&ctx, (char*) query, len);
+  socks5_dns_over_tcp_handshake(&ctx, 0, SERVER_IP);
+  server_recv_dns_query(&ctx, query, len);
+
+  // Close in the middle of a reply
+  build_dns_reply(reply, query, len, 100);
+  server_send_chunks(&ctx, reply, 50, 2);
+  close_server_socket(&ctx);
+
+  assert(ctx.rx_len == 0);
+  assert(ctx.num_closes == 1);
+  assert(ctx.close_status == CONN_STATUS_CLOSED);
+
+  test_teardown(&ctx);
+}
+
+/* ******************************************************* */
+
+static void test_socks5_dns_over_tcp_invalid_messages() {
+  test_ctx_t ctx;
+  uint8_t query[DNS_MAX_QUERY_LEN];
+  const uint8_t short_reply[] = {0, DNS_HDR_LEN - 1};
+
+  test_init(&ctx, on_send_client);
+  socks5_dns_over_tcp_proxy(&ctx);
+
+  // Too short to be a DNS message, must not be sent to the server
+  client_send_udp(&ctx, stream, DNS_HDR_LEN - 1);
+
+  int len = build_dns_query(query, 1, 0);
+  client_send_udp(&ctx, (char*) query, len);
+  socks5_dns_over_tcp_handshake(&ctx, 0, SERVER_IP);
+  server_recv_dns_query(&ctx, query, len);
+
+  server_send_chunks(&ctx, short_reply, sizeof(short_reply), sizeof(short_reply));
+
+  assert(ctx.rx_len == 0);
+  assert(ctx.num_closes == 1);
+  assert(ctx.close_status == CONN_STATUS_ERROR);
+
+  test_teardown(&ctx);
+}
+
+/* ******************************************************* */
+
 static const test_t tests[] = {
   {"large_mss_clamped_to_mtu", test_large_mss_clamped_to_mtu},
   {"mss_clamped_to_configured_mtu", test_mss_clamped_to_configured_mtu},
@@ -2029,6 +2373,14 @@ static const test_t tests[] = {
   {"socks5_udp_ipv4_mapped_source", test_socks5_udp_ipv4_mapped_source},
   {"ipv6_client_socks5_udp_dnat_to_ipv4", test_ipv6_client_socks5_udp_dnat_to_ipv4},
   {"socks5_udp_dropped_dns_query_not_pending", test_socks5_udp_dropped_dns_query_not_pending},
+  {"socks5_dns_over_tcp", test_socks5_dns_over_tcp},
+  {"socks5_dns_over_tcp_split_reply", test_socks5_dns_over_tcp_split_reply},
+  {"ipv6_client_socks5_dns_over_tcp_dnat_to_ipv4", test_ipv6_client_socks5_dns_over_tcp_dnat_to_ipv4},
+  {"socks5_dns_over_tcp_big_reply_truncated", test_socks5_dns_over_tcp_big_reply_truncated},
+  {"socks5_dns_over_tcp_edns_size_honored", test_socks5_dns_over_tcp_edns_size_honored},
+  {"socks5_dns_over_tcp_refused", test_socks5_dns_over_tcp_refused},
+  {"socks5_dns_over_tcp_server_close", test_socks5_dns_over_tcp_server_close},
+  {"socks5_dns_over_tcp_invalid_messages", test_socks5_dns_over_tcp_invalid_messages},
 };
 
 /* ******************************************************* */
