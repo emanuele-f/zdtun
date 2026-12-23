@@ -116,6 +116,7 @@ typedef struct zdtun_conn {
   proxy_mode_t proxy_mode;
   socks5_status_t socks5_status;
   uint8_t socks5_skip;
+  zdtun_socks5_error_t socks5_error;
 
   union {
     struct {
@@ -422,6 +423,9 @@ zdtun_conn_status_t zdtun_conn_get_status(const zdtun_conn_t *conn) {
 }
 int zdtun_conn_get_error(const zdtun_conn_t *conn) {
   return conn->error;
+}
+zdtun_socks5_error_t zdtun_conn_get_socks5_error(const zdtun_conn_t *conn) {
+  return conn->socks5_error;
 }
 
 
@@ -2028,8 +2032,7 @@ static int handle_tcp_reply(zdtun_t *tun, zdtun_conn_t *conn) {
     if(socks5_in_progress(conn)) {
       // The client is still waiting for the SYN+ACK, so it only accepts a RST
       error("SOCKS5 server closed the connection during the handshake");
-      zdtun_conn_close(tun, conn, CONN_STATUS_SOCKS5_ERROR);
-      return -1;
+      return close_with_socks5_error(tun, conn, SOCKS5_ERR_CONNECTION_CLOSED);
     }
 
     if(!conn->tcp.fin_ack_sent) {

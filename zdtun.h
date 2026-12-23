@@ -263,6 +263,26 @@ typedef enum {
   CONN_STATUS_SOCKS5_ERROR,
 } zdtun_conn_status_t;
 
+typedef enum {
+  SOCKS5_ERR_NONE = 0,
+
+  // Reply codes of the proxy, see RFC 1928 6
+  SOCKS5_ERR_GENERAL_FAILURE,
+  SOCKS5_ERR_NOT_ALLOWED_BY_RULESET,
+  SOCKS5_ERR_NETWORK_UNREACHABLE,
+  SOCKS5_ERR_HOST_UNREACHABLE,
+  SOCKS5_ERR_CONNECTION_REFUSED,
+  SOCKS5_ERR_TTL_EXPIRED,
+  SOCKS5_ERR_COMMAND_UNSUPPORTED,
+  SOCKS5_ERR_ADDRTYPE_UNSUPPORTED,
+
+  // Errors detected by zdtun
+  SOCKS5_ERR_AUTH_METHOD_REJECTED,
+  SOCKS5_ERR_AUTH_FAILED,
+  SOCKS5_ERR_INVALID_REPLY,
+  SOCKS5_ERR_CONNECTION_CLOSED,
+} zdtun_socks5_error_t;
+
 /*
  * @brief A connections iterator.
  * @return 0 to continue iteration, != 0 to abort it.
@@ -528,6 +548,7 @@ const zdtun_5tuple_t* zdtun_conn_get_5tuple(const zdtun_conn_t *conn);
 time_t zdtun_conn_get_last_seen(const zdtun_conn_t *conn);
 zdtun_conn_status_t zdtun_conn_get_status(const zdtun_conn_t *conn);
 int zdtun_conn_get_error(const zdtun_conn_t *conn);
+zdtun_socks5_error_t zdtun_conn_get_socks5_error(const zdtun_conn_t *conn);
 socket_t zdtun_conn_get_socket(const zdtun_conn_t *conn);
 char* zdtun_5tuple2str(const zdtun_5tuple_t *tuple, char *buf, size_t bufsize);
 

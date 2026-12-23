@@ -35,6 +35,7 @@ typedef enum {
 #define socks5_in_progress(c) ((c->proxy_mode == PROXY_SOCKS5)\
   && (c->socks5_status != SOCKS5_ESTABLISHED))
 
+int close_with_socks5_error(zdtun_t *tun, zdtun_conn_t *conn, zdtun_socks5_error_t err);
 int socks5_connect(zdtun_t *tun, zdtun_conn_t *conn);
 int handle_socks5_reply(zdtun_t *tun, zdtun_conn_t *conn, char *data, int len);
 int handle_socks5_udp_fwd(zdtun_t *tun, const zdtun_pkt_t *pkt, zdtun_conn_t *conn);

@@ -50,17 +50,13 @@ struct socks5_connect_reply {
   //uint16_t bndport;
 } PACK_OFF;
 
-typedef enum {
-  SOCKS5_REQUEST_GRANTED        = 0,
-  SOCKS5_GENERAL_FAILURE        = 1,
-  SOCKS5_NOT_ALLOWED_BY_RULESET = 2,
-  SOCKS5_NETWORK_UNREACHABLE    = 3,
-  SOCKS5_HOST_UNREACHABLE       = 4,
-  SOCKS5_CONNECTION_REFUSED     = 5,
-  SOCKS5_TTL_EXPIRED            = 6,
-  SOCKS5_PROTO_ERROR            = 7,
-  SOCKS5_ADDRTYPE_UNSUPPORTED   = 8
-} socks5_connect_status;
+/* ******************************************************* */
+
+int close_with_socks5_error(zdtun_t *tun, zdtun_conn_t *conn, zdtun_socks5_error_t err) {
+  conn->socks5_error = err;
+  zdtun_conn_close(tun, conn, CONN_STATUS_SOCKS5_ERROR);
+  return -1;
+}
 
 /* ******************************************************* */
 
@@ -171,18 +167,15 @@ int handle_socks5_reply(zdtun_t *tun, zdtun_conn_t *conn, char *data, int len) {
   if(conn->socks5_status == SOCKS5_HELLO) {
     struct socks5_srv_choice *reply = (struct socks5_srv_choice*) data;
 
-    if((len != 2) || (reply->ver != 5)) {
-      zdtun_conn_close(tun, conn, CONN_STATUS_SOCKS5_ERROR);
-      return -1;
-    }
+    if((len != 2) || (reply->ver != 5))
+      return close_with_socks5_error(tun, conn, SOCKS5_ERR_INVALID_REPLY);
 
     if(reply->cauth != 0) {
       if((reply->cauth == SOCKS5_AUTH_USERNAME_PASSWORD) && tun->socks5_user)
         return socks5_auth(tun, conn);
 
       error("SOCKS5 bad auth: %d", reply->cauth);
-      zdtun_conn_close(tun, conn, CONN_STATUS_SOCKS5_ERROR);
-      return -1;
+      return close_with_socks5_error(tun, conn, SOCKS5_ERR_AUTH_METHOD_REJECTED);
     }
 
     return socks5_req(tun, conn);
@@ -191,18 +184,15 @@ int handle_socks5_reply(zdtun_t *tun, zdtun_conn_t *conn, char *data, int len) {
 
     if((len < sizeof(*reply)) || (reply->ver != 1) || (reply->status != 0)) {
       error("SOCKS5 bad auth reply[v%d]: %d", reply->ver, reply->status);
-      zdtun_conn_close(tun, conn, CONN_STATUS_SOCKS5_ERROR);
-      return -1;
+      return close_with_socks5_error(tun, conn, SOCKS5_ERR_AUTH_FAILED);
     }
 
     return socks5_req(tun, conn);
   } else if(conn->socks5_status == SOCKS5_CONNECTING) {
     struct socks5_connect_reply *reply = (struct socks5_connect_reply*) data;
 
-    if((len < 4) || (reply->ver != 5)) {
-      zdtun_conn_close(tun, conn, CONN_STATUS_SOCKS5_ERROR);
-      return -1;
-    }
+    if((len < 4) || (reply->ver != 5))
+      return close_with_socks5_error(tun, conn, SOCKS5_ERR_INVALID_REPLY);
 
     if(reply->status != 0) {
       zdtun_conn_status_t status;
@@ -210,13 +200,16 @@ int handle_socks5_reply(zdtun_t *tun, zdtun_conn_t *conn, char *data, int len) {
 
       debug("SOCKS5 connect failed with code %d", reply->status);
 
+      conn->socks5_error = (reply->status <= SOCKS5_ERR_ADDRTYPE_UNSUPPORTED) ?
+        reply->status : SOCKS5_ERR_INVALID_REPLY;
+
       switch(reply->status) {
-        case SOCKS5_HOST_UNREACHABLE:
-        case SOCKS5_NETWORK_UNREACHABLE:
+        case SOCKS5_ERR_HOST_UNREACHABLE:
+        case SOCKS5_ERR_NETWORK_UNREACHABLE:
           status = CONN_STATUS_UNREACHABLE;
           rv = 0;
           break;
-        case SOCKS5_CONNECTION_REFUSED:
+        case SOCKS5_ERR_CONNECTION_REFUSED:
           status = CONN_STATUS_SOCKET_ERROR;
           rv = 0;
           break;
@@ -239,8 +232,7 @@ int handle_socks5_reply(zdtun_t *tun, zdtun_conn_t *conn, char *data, int len) {
       else {
         error("invalid SOCKS5 addr type: %d", addrtype);
 
-        zdtun_conn_close(tun, conn, CONN_STATUS_SOCKS5_ERROR);
-        return -1;
+        return close_with_socks5_error(tun, conn, SOCKS5_ERR_INVALID_REPLY);
       }
 
       // DSTPORT
@@ -278,8 +270,7 @@ int handle_socks5_reply(zdtun_t *tun, zdtun_conn_t *conn, char *data, int len) {
   } else {
     error("invalid SOCKS5 status: %d", conn->socks5_status);
 
-    zdtun_conn_close(tun, conn, CONN_STATUS_SOCKS5_ERROR);
-    return -1;
+    return close_with_socks5_error(tun, conn, SOCKS5_ERR_INVALID_REPLY);
   }
 }
 
@@ -476,8 +467,11 @@ static int handle_socks5_udp_ctrl(zdtun_t *tun, zdtun_conn_t *conn) {
     // The UDP association terminates with the TCP connection (RFC 1928 7)
     debug("SOCKS5 server closed the UDP association");
 
-    zdtun_conn_close(tun, conn, socks5_in_progress(conn) ?
-      CONN_STATUS_SOCKS5_ERROR : CONN_STATUS_CLOSED);
+    if(socks5_in_progress(conn))
+      close_with_socks5_error(tun, conn, SOCKS5_ERR_CONNECTION_CLOSED);
+    else
+      zdtun_conn_close(tun, conn, CONN_STATUS_CLOSED);
+
     return 0;
   }
 
