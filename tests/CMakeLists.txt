@@ -106,6 +106,7 @@ set(STACK_TESTS
   stale_read_event_with_zero_window
   zero_window_upload_delivered
   zero_window_syn_socks5_handshake
+  socks5_data_after_reply
   socks5_server_close_during_handshake
   large_window_scale_clamped
   syn_ack_window_not_scaled

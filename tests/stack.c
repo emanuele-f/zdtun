@@ -925,6 +925,66 @@ static void test_zero_window_syn_socks5_handshake() {
 
 /* ******************************************************* */
 
+// The server data in the same segment of the proxy reply must reach the client
+static void test_socks5_data_after_reply() {
+  const char srv_choice[] = {5, 0};
+  const char banner[] = "SSH-2.0\r\n";
+  int banner_len = sizeof(banner) - 1;
+
+  // the size of the first segment: whole reply, split before and inside the BND address
+  const int first_len[] = {0, 4, 6};
+
+  // IPv4 and IPv6 BND address
+  for(int i = 0; i < 6; i++) {
+    test_ctx_t ctx;
+    zdtun_ip_t proxy_ip = {0};
+    char rx[16];
+    char reply[64] = {5, 0, 0, (i < 3) ? 1 : 4};
+    int bnd_len = ((i < 3) ? 4 : 16) + 2;
+    int reply_len = 4 + bnd_len + banner_len;
+    int first = first_len[i % 3];
+
+    memcpy(reply + 4 + bnd_len, banner, banner_len);
+
+    test_init(&ctx, on_send_client);
+
+    proxy_ip.ip4 = inet_addr(SERVER_IP);
+    zdtun_set_socks5_proxy(ctx.tun, &proxy_ip, htons(ctx.server_port), 4);
+    zdtun_conn_proxy(lookup_client_conn(&ctx, 1));
+
+    client_syn_with_window(&ctx, CLIENT_WINDOW);
+    accept_server_sock(&ctx);
+
+    // Completes the connect, if in progress
+    poll_events(&ctx);
+
+    assert(recv(ctx.server_sock, rx, sizeof(rx), 0) == 3);
+    assert(send(ctx.server_sock, srv_choice, sizeof(srv_choice), 0) == sizeof(srv_choice));
+    process_events(&ctx);
+    assert(recv(ctx.server_sock, rx, sizeof(rx), 0) == SOCKS5_REQ_LEN);
+
+    if(first > 0) {
+      assert(send(ctx.server_sock, reply, first, 0) == first);
+      process_events(&ctx);
+      assert(!ctx.syn_ack_received);
+    }
+
+    assert(send(ctx.server_sock, reply + first, reply_len - first, 0) == (reply_len - first));
+    process_events(&ctx);
+    assert(ctx.syn_ack_received);
+    assert(ctx.rx_len == 0);
+
+    client_ack(&ctx);
+    process_events(&ctx);
+    assert(ctx.rx_len == banner_len);
+    assert(memcmp(client_rx, banner, banner_len) == 0);
+
+    test_teardown(&ctx);
+  }
+}
+
+/* ******************************************************* */
+
 // The client is still waiting for the SYN+ACK, so it only accepts a RST
 static void test_socks5_server_close_during_handshake() {
   test_ctx_t ctx;
@@ -2694,6 +2754,7 @@ static const test_t tests[] = {
   {"stale_read_event_with_zero_window", test_stale_read_event_with_zero_window},
   {"zero_window_upload_delivered", test_zero_window_upload_delivered},
   {"zero_window_syn_socks5_handshake", test_zero_window_syn_socks5_handshake},
+  {"socks5_data_after_reply", test_socks5_data_after_reply},
   {"socks5_server_close_during_handshake", test_socks5_server_close_during_handshake},
   {"large_window_scale_clamped", test_large_window_scale_clamped},
   {"syn_ack_window_not_scaled", test_syn_ack_window_not_scaled},

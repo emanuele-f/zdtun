@@ -288,9 +288,25 @@ static int handle_socks5_reply(zdtun_conn_t *conn, char *data, int len) {
 
 /* ******************************************************* */
 
+// Returns how many of the len bytes received belong to the proxy reply
+static int socks5_reply_len(const zdtun_conn_t *conn, const char *data, int len) {
+  int reply_len = len;
+
+  if(conn->socks5.status == SOCKS5_SKIP_BND)
+    reply_len = conn->socks5.skip;
+  else if((conn->socks5.status == SOCKS5_CONNECTING) && (len >= 4))
+    reply_len = 4 + ((data[3] == 1) ? 4 : 16) + 2;
+
+  return min(len, reply_len);
+}
+
+/* ******************************************************* */
+
 static int recv_socks5_reply(zdtun_conn_t *conn) {
   char buf[64];
-  int len = recv(conn->sock, buf, sizeof(buf), 0);
+
+  // The reply can be followed by the server data, which must be left in the socket
+  int len = recv(conn->sock, buf, sizeof(buf), MSG_PEEK);
 
   conn->tstamp = zdtun_now(conn->tun);
 
@@ -302,6 +318,11 @@ static int recv_socks5_reply(zdtun_conn_t *conn) {
     error("SOCKS5 server closed the connection during the handshake");
     return close_with_proxy_error(conn, PROXY_ERR_CONNECTION_CLOSED);
   }
+
+  len = socks5_reply_len(conn, buf, len);
+
+  if(recv(conn->sock, buf, len, 0) != len)
+    return close_with_socket_error(conn, "SOCKS5 TCP recv");
 
   return handle_socks5_reply(conn, buf, len);
 }
