@@ -891,8 +891,8 @@ static void test_zero_window_syn_socks5_handshake() {
   test_init(&ctx, on_send_client);
 
   proxy_ip.ip4 = inet_addr(SERVER_IP);
-  zdtun_set_socks5_proxy(ctx.tun, &proxy_ip, htons(ctx.server_port), 4);
-  zdtun_conn_proxy(lookup_client_conn(&ctx, 1));
+  zdtun_proxy_t *proxy = zdtun_add_socks5_proxy(ctx.tun, &proxy_ip, htons(ctx.server_port), 4);
+  zdtun_conn_set_proxy(lookup_client_conn(&ctx, 1), proxy, 0);
 
   client_syn_with_window(&ctx, 0);
   accept_server_sock(&ctx);
@@ -949,8 +949,8 @@ static void test_socks5_data_after_reply() {
     test_init(&ctx, on_send_client);
 
     proxy_ip.ip4 = inet_addr(SERVER_IP);
-    zdtun_set_socks5_proxy(ctx.tun, &proxy_ip, htons(ctx.server_port), 4);
-    zdtun_conn_proxy(lookup_client_conn(&ctx, 1));
+    zdtun_proxy_t *proxy = zdtun_add_socks5_proxy(ctx.tun, &proxy_ip, htons(ctx.server_port), 4);
+    zdtun_conn_set_proxy(lookup_client_conn(&ctx, 1), proxy, 0);
 
     client_syn_with_window(&ctx, CLIENT_WINDOW);
     accept_server_sock(&ctx);
@@ -994,8 +994,8 @@ static void test_socks5_server_close_during_handshake() {
   test_init(&ctx, on_send_client);
 
   proxy_ip.ip4 = inet_addr(SERVER_IP);
-  zdtun_set_socks5_proxy(ctx.tun, &proxy_ip, htons(ctx.server_port), 4);
-  zdtun_conn_proxy(lookup_client_conn(&ctx, 1));
+  zdtun_proxy_t *proxy = zdtun_add_socks5_proxy(ctx.tun, &proxy_ip, htons(ctx.server_port), 4);
+  zdtun_conn_set_proxy(lookup_client_conn(&ctx, 1), proxy, 0);
 
   client_syn_with_window(&ctx, CLIENT_WINDOW);
   accept_server_sock(&ctx);
@@ -1588,8 +1588,8 @@ static void test_ipv6_client_ipv4_socks5_proxy() {
   test_init_ipv6(&ctx);
 
   proxy_ip.ip4 = inet_addr(SERVER_IP);
-  zdtun_set_socks5_proxy(ctx.tun, &proxy_ip, htons(ctx.server_port), 4);
-  zdtun_conn_proxy(create_client_conn(&ctx, IPPROTO_TCP));
+  zdtun_proxy_t *proxy = zdtun_add_socks5_proxy(ctx.tun, &proxy_ip, htons(ctx.server_port), 4);
+  zdtun_conn_set_proxy(create_client_conn(&ctx, IPPROTO_TCP), proxy, 0);
 
   client_syn_with_window(&ctx, CLIENT_WINDOW);
   accept_server_sock(&ctx);
@@ -1631,8 +1631,8 @@ static void socks5_udp_proxy(test_ctx_t *ctx) {
   zdtun_ip_t proxy_ip = {0};
 
   proxy_ip.ip4 = inet_addr(SERVER_IP);
-  zdtun_set_socks5_proxy(ctx->tun, &proxy_ip, htons(ctx->server_port), 4);
-  zdtun_conn_proxy(create_client_conn(ctx, IPPROTO_UDP));
+  zdtun_proxy_t *proxy = zdtun_add_socks5_proxy(ctx->tun, &proxy_ip, htons(ctx->server_port), 4);
+  zdtun_conn_set_proxy(create_client_conn(ctx, IPPROTO_UDP), proxy, 0);
 }
 
 /* ******************************************************* */
@@ -2011,9 +2011,9 @@ static void test_socks5_udp_dropped_dns_query_not_pending() {
   test_init(&ctx, on_send_client);
 
   proxy_ip.ip4 = inet_addr(SERVER_IP);
-  zdtun_set_socks5_proxy(ctx.tun, &proxy_ip, htons(ctx.server_port), 4);
+  zdtun_proxy_t *proxy = zdtun_add_socks5_proxy(ctx.tun, &proxy_ip, htons(ctx.server_port), 4);
   ctx.server_port = 53;
-  zdtun_conn_proxy(create_client_conn(&ctx, IPPROTO_UDP));
+  zdtun_conn_set_proxy(create_client_conn(&ctx, IPPROTO_UDP), proxy, 0);
 
   // The first query is dropped while flushing the queue, the second one when forwarded
   force_sendmsg_error = EMSGSIZE;
@@ -2044,9 +2044,9 @@ static void socks5_dns_over_tcp_proxy(test_ctx_t *ctx) {
   zdtun_ip_t proxy_ip = {0};
 
   proxy_ip.ip4 = inet_addr(SERVER_IP);
-  zdtun_set_socks5_proxy(ctx->tun, &proxy_ip, htons(ctx->server_port), 4);
+  zdtun_proxy_t *proxy = zdtun_add_socks5_proxy(ctx->tun, &proxy_ip, htons(ctx->server_port), 4);
   ctx->server_port = 53;
-  assert(zdtun_conn_proxy_dns_over_tcp(create_client_conn(ctx, IPPROTO_UDP)) == 1);
+  assert(zdtun_conn_set_proxy(create_client_conn(ctx, IPPROTO_UDP), proxy, 1) == 1);
 }
 
 /* ******************************************************* */
@@ -2381,18 +2381,21 @@ static void test_socks5_dns_over_tcp_invalid_messages() {
 
 /* ******************************************************* */
 
-// Creates a client connection via HTTP proxy
-static zdtun_conn_t* http_proxy_conn(test_ctx_t *ctx, uint8_t ipproto) {
+// Creates a client connection via HTTP proxy. The user is NULL if there is no authentication
+static zdtun_conn_t* http_proxy_conn(test_ctx_t *ctx, uint8_t ipproto, const char *user, const char *pass) {
   zdtun_ip_t proxy_ip = {0};
 
   proxy_ip.ip4 = inet_addr(SERVER_IP);
-  zdtun_set_http_proxy(ctx->tun, &proxy_ip, htons(ctx->server_port), 4);
+  zdtun_proxy_t *proxy = zdtun_add_http_proxy(ctx->tun, &proxy_ip, htons(ctx->server_port), 4);
+
+  if(user)
+    zdtun_proxy_set_credentials(proxy, user, pass);
 
   if(ipproto == IPPROTO_UDP)
     ctx->server_port = 53;
 
   zdtun_conn_t *conn = create_client_conn(ctx, ipproto);
-  assert((ipproto == IPPROTO_UDP) ? zdtun_conn_proxy_dns_over_tcp(conn) : zdtun_conn_proxy(conn));
+  assert(zdtun_conn_set_proxy(conn, proxy, (ipproto == IPPROTO_UDP)));
 
   return conn;
 }
@@ -2413,10 +2416,10 @@ static void http_proxy_accept(test_ctx_t *ctx, const char *dst, const char *head
 
 /* ******************************************************* */
 
-static void http_proxy_tcp_connect(test_ctx_t *ctx, const char *headers) {
+static void http_proxy_tcp_connect(test_ctx_t *ctx, const char *user, const char *pass, const char *headers) {
   char dst[64];
 
-  http_proxy_conn(ctx, IPPROTO_TCP);
+  http_proxy_conn(ctx, IPPROTO_TCP, user, pass);
   client_syn_with_window(ctx, CLIENT_WINDOW);
 
   snprintf(dst, sizeof(dst), (ctx->ipver == 4) ? "%s:%u" : "[%s]:%u",
@@ -2429,7 +2432,7 @@ static void http_proxy_tcp_connect(test_ctx_t *ctx, const char *headers) {
 static void assert_http_proxy_tcp_works(test_ctx_t *ctx) {
   const char reply[] = "HTTP/1.1 200 Connection established\r\nVia: test\r\n\r\n";
 
-  http_proxy_tcp_connect(ctx, "");
+  http_proxy_tcp_connect(ctx, NULL, NULL, "");
   server_send_chunks(ctx, (const uint8_t*) reply, sizeof(reply) - 2, sizeof(reply) - 2);
   assert(!ctx->syn_ack_received);
 
@@ -2471,7 +2474,7 @@ static void test_http_proxy_split_reply() {
   const char reply[] = "HTTP/1.0 200 OK\r\n\r\n";
 
   test_init(&ctx, on_send_client);
-  http_proxy_tcp_connect(&ctx, "");
+  http_proxy_tcp_connect(&ctx, NULL, NULL, "");
 
   server_send_chunks(&ctx, (const uint8_t*) reply, sizeof(reply) - 2, 1);
   assert(!ctx.syn_ack_received);
@@ -2491,7 +2494,7 @@ static void test_http_proxy_data_after_reply() {
   const char reply[] = "HTTP/1.1 200 OK\r\n\r\nSSH-2.0\r\n\r\n";
 
   test_init(&ctx, on_send_client);
-  http_proxy_tcp_connect(&ctx, "");
+  http_proxy_tcp_connect(&ctx, NULL, NULL, "");
 
   assert(send(ctx.server_sock, reply, sizeof(reply) - 1, 0) == (sizeof(reply) - 1));
   process_events(&ctx);
@@ -2519,7 +2522,7 @@ static void test_http_proxy_interim_replies() {
     test_ctx_t ctx;
 
     test_init(&ctx, on_send_client);
-    http_proxy_tcp_connect(&ctx, "");
+    http_proxy_tcp_connect(&ctx, NULL, NULL, "");
 
     if(i == 0) {
       assert(send(ctx.server_sock, reply, reply_len, 0) == reply_len);
@@ -2556,10 +2559,9 @@ static void test_http_proxy_auth() {
     char header[128];
 
     test_init(&ctx, on_send_client);
-    zdtun_set_http_proxy_userpass(ctx.tun, credentials[i][0], credentials[i][1]);
 
     snprintf(header, sizeof(header), "Proxy-Authorization: Basic %s\r\n", credentials[i][2]);
-    http_proxy_tcp_connect(&ctx, header);
+    http_proxy_tcp_connect(&ctx, credentials[i][0], credentials[i][1], header);
 
     test_teardown(&ctx);
   }
@@ -2573,10 +2575,7 @@ static void assert_http_proxy_error(const char *user, const char *reply,
 
   test_init(&ctx, on_send_client);
 
-  if(user)
-    zdtun_set_http_proxy_userpass(ctx.tun, user, "");
-
-  zdtun_conn_t *conn = http_proxy_conn(&ctx, IPPROTO_TCP);
+  zdtun_conn_t *conn = http_proxy_conn(&ctx, IPPROTO_TCP, user, "");
   client_syn_with_window(&ctx, CLIENT_WINDOW);
   accept_server_sock(&ctx);
   poll_events(&ctx);
@@ -2639,7 +2638,7 @@ static void test_http_proxy_endless_reply() {
   char data[1000];
 
   test_init(&ctx, on_send_client);
-  http_proxy_tcp_connect(&ctx, "");
+  http_proxy_tcp_connect(&ctx, NULL, NULL, "");
 
   assert(send(ctx.server_sock, "HTTP/1.1 200 OK\r\n", 17, 0) == 17);
   memset(data, 'a', sizeof(data));
@@ -2664,8 +2663,8 @@ static void test_http_proxy_udp_not_proxied() {
   test_init(&ctx, on_send_client);
 
   proxy_ip.ip4 = inet_addr(SERVER_IP);
-  zdtun_set_http_proxy(ctx.tun, &proxy_ip, htons(ctx.server_port), 4);
-  assert(zdtun_conn_proxy(create_client_conn(&ctx, IPPROTO_UDP)) == 0);
+  zdtun_proxy_t *proxy = zdtun_add_http_proxy(ctx.tun, &proxy_ip, htons(ctx.server_port), 4);
+  assert(zdtun_conn_set_proxy(create_client_conn(&ctx, IPPROTO_UDP), proxy, 0) == 0);
 
   test_teardown(&ctx);
 }
@@ -2682,7 +2681,7 @@ static void test_http_proxy_dns_over_tcp_dnat() {
   test_init(&ctx, on_send_client);
 
   dnat_ip.ip4 = inet_addr(DNAT_IP);
-  zdtun_conn_dnat(http_proxy_conn(&ctx, IPPROTO_UDP), &dnat_ip, htons(53), 4);
+  zdtun_conn_dnat(http_proxy_conn(&ctx, IPPROTO_UDP, NULL, NULL), &dnat_ip, htons(53), 4);
 
   int len = build_dns_query(query, 1, 0);
   client_send_udp(&ctx, (char*) query, len);
@@ -2708,7 +2707,7 @@ static void test_http_proxy_dns_over_tcp_refused() {
   uint8_t query[DNS_MAX_QUERY_LEN];
 
   test_init(&ctx, on_send_client);
-  zdtun_conn_t *conn = http_proxy_conn(&ctx, IPPROTO_UDP);
+  zdtun_conn_t *conn = http_proxy_conn(&ctx, IPPROTO_UDP, NULL, NULL);
 
   // both queries are queued during the handshake
   for(int i = 1; i <= 2; i++) {
@@ -2726,6 +2725,58 @@ static void test_http_proxy_dns_over_tcp_refused() {
   assert(zdtun_conn_get_proxy_error(conn) == PROXY_ERR_NOT_ALLOWED_BY_RULESET);
 
   test_teardown(&ctx);
+}
+
+/* ******************************************************* */
+
+// Adds proxies which must not be used, as nothing listens on their port
+static void add_unused_proxies(test_ctx_t *ctx) {
+  zdtun_ip_t proxy_ip = {0};
+  proxy_ip.ip4 = inet_addr(SERVER_IP);
+
+  zdtun_proxy_set_credentials(zdtun_add_socks5_proxy(ctx->tun, &proxy_ip, htons(1), 4), "unused", "unused");
+  zdtun_proxy_set_credentials(zdtun_add_http_proxy(ctx->tun, &proxy_ip, htons(1), 4), "unused", "unused");
+}
+
+/* ******************************************************* */
+
+// Each connection must use the address, protocol and credentials of its own proxy
+static void test_multiple_proxies() {
+  const char srv_choice[] = {5, 2};
+  const char auth_req[] = "\x01\x04user\x04pass";
+  int auth_len = sizeof(auth_req) - 1;
+  zdtun_ip_t proxy_ip = {0};
+  test_ctx_t ctx;
+  uint8_t rx[32];
+
+  test_init(&ctx, on_send_client);
+  add_unused_proxies(&ctx);
+  proxy_ip.ip4 = inet_addr(SERVER_IP);
+  zdtun_proxy_t *proxy = zdtun_add_socks5_proxy(ctx.tun, &proxy_ip, htons(ctx.server_port), 4);
+  zdtun_proxy_set_credentials(proxy, "user", "pass");
+  add_unused_proxies(&ctx);
+
+  assert(zdtun_conn_set_proxy(create_client_conn(&ctx, IPPROTO_TCP), proxy, 0) == 1);
+  client_syn_with_window(&ctx, CLIENT_WINDOW);
+  accept_server_sock(&ctx);
+  poll_events(&ctx);
+
+  assert(recv(ctx.server_sock, rx, sizeof(rx), 0) == 3);
+  assert(rx[2] == 2);
+  assert(send(ctx.server_sock, srv_choice, sizeof(srv_choice), 0) == sizeof(srv_choice));
+  process_events(&ctx);
+  assert(recv(ctx.server_sock, rx, sizeof(rx), 0) == auth_len);
+  assert(memcmp(rx, auth_req, auth_len) == 0);
+  test_teardown(&ctx);
+
+  test_init(&ctx, on_send_client);
+  add_unused_proxies(&ctx);
+  http_proxy_tcp_connect(&ctx, "user", "pass", "Proxy-Authorization: Basic dXNlcjpwYXNz\r\n");
+  test_teardown(&ctx);
+
+  test_init(&ctx, on_send_client);
+  add_unused_proxies(&ctx);
+  assert_http_proxy_tcp_works(&ctx);
 }
 
 /* ******************************************************* */
@@ -2802,6 +2853,7 @@ static const test_t tests[] = {
   {"http_proxy_udp_not_proxied", test_http_proxy_udp_not_proxied},
   {"http_proxy_dns_over_tcp_dnat", test_http_proxy_dns_over_tcp_dnat},
   {"http_proxy_dns_over_tcp_refused", test_http_proxy_dns_over_tcp_refused},
+  {"multiple_proxies", test_multiple_proxies},
 };
 
 /* ******************************************************* */

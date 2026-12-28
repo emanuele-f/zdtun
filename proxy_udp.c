@@ -72,7 +72,7 @@ int handle_proxied_udp_fwd(zdtun_conn_t *conn, const zdtun_pkt_t *pkt) {
   zdtun_t *tun = conn->tun;
 
   if(conn->status == CONN_STATUS_NEW) {
-    int family = (tun->proxy.ipver == 4) ? PF_INET : PF_INET6;
+    int family = (conn->proxy->addr.ipver == 4) ? PF_INET : PF_INET6;
     int rv;
 
     debug("Allocating new proxy connection for UDP port %d", ntohs(conn->tuple.src_port));

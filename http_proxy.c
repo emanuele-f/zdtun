@@ -60,28 +60,27 @@ static char* base64_encode(const char *data, size_t len) {
 
 /* ******************************************************* */
 
-void zdtun_set_http_proxy(zdtun_t *tun, const zdtun_ip_t *proxy_ip,
+zdtun_proxy_t* zdtun_add_http_proxy(zdtun_t *tun, const zdtun_ip_t *proxy_ip,
         uint16_t proxy_port, uint8_t ipver) {
-  set_proxy(tun, PROXY_HTTP, proxy_ip, proxy_port, ipver);
+  return add_proxy(tun, PROXY_HTTP, proxy_ip, proxy_port, ipver);
 }
 
 /* ******************************************************* */
 
-void zdtun_set_http_proxy_userpass(zdtun_t *tun, const char *username, const char *password) {
-  size_t len = strlen(username) + 1 + strlen(password);
+// Returns the Basic authentication credentials, to be freed by the caller
+static char* http_proxy_basic_auth(const zdtun_proxy_t *proxy) {
+  size_t len = strlen(proxy->user) + 1 + strlen(proxy->pass);
   char *userpass = malloc(len + 1);
 
-  free(tun->http_proxy_auth);
-  tun->http_proxy_auth = NULL;
+  if(!userpass)
+    return NULL;
 
-  if(userpass) {
-    snprintf(userpass, len + 1, "%s:%s", username, password);
-    tun->http_proxy_auth = base64_encode(userpass, len);
-    free(userpass);
-  }
+  snprintf(userpass, len + 1, "%s:%s", proxy->user, proxy->pass);
 
-  if(!tun->http_proxy_auth)
-    error("malloc(http_proxy_auth) failed");
+  char *rv = base64_encode(userpass, len);
+  free(userpass);
+
+  return rv;
 }
 
 /* ******************************************************* */
@@ -91,18 +90,29 @@ int http_proxy_connect(zdtun_conn_t *conn) {
   uint8_t ipver = dnat ? dnat->ipver : conn->tuple.ipver;
   const zdtun_ip_t *ip = dnat ? &dnat->ip : &conn->tuple.dst_ip;
   uint16_t port = ntohs(dnat ? dnat->port : conn->tuple.dst_port);
-  const char *auth = conn->tun->http_proxy_auth;
+  char *auth = NULL;
   char ip_str[INET6_ADDRSTRLEN];
   char dst[INET6_ADDRSTRLEN + 8]; // "[ip]:port"
 
   inet_ntop((ipver == 4) ? AF_INET : AF_INET6, ip, ip_str, sizeof(ip_str));
   snprintf(dst, sizeof(dst), (ipver == 4) ? "%s:%u" : "[%s]:%u", ip_str, port);
 
+  if(conn->proxy->user) {
+    auth = http_proxy_basic_auth(conn->proxy);
+
+    if(!auth) {
+      error("malloc(HTTP auth) failed");
+      zdtun_conn_close(conn, CONN_STATUS_ERROR);
+      return -1;
+    }
+  }
+
   size_t bufsize = 128 + 2 * sizeof(dst) + (auth ? strlen(auth) : 0);
   char *req = malloc(bufsize);
 
   if(!req) {
     error("malloc(HTTP CONNECT) failed");
+    free(auth);
     zdtun_conn_close(conn, CONN_STATUS_ERROR);
     return -1;
   }
@@ -112,6 +122,7 @@ int http_proxy_connect(zdtun_conn_t *conn) {
   int rv = send(conn->sock, req, len, 0);
 
   free(req);
+  free(auth);
 
   if(rv < 0)
     return close_with_socket_error(conn, "HTTP CONNECT send");
@@ -129,7 +140,7 @@ static int http_proxy_connect_failed(zdtun_conn_t *conn, int code) {
     case 405: // Method Not Allowed
       return close_with_proxy_error(conn, PROXY_ERR_NOT_ALLOWED_BY_RULESET);
     case 407: // Proxy Authentication Required
-      return close_with_proxy_error(conn, conn->tun->http_proxy_auth ?
+      return close_with_proxy_error(conn, conn->proxy->user ?
         PROXY_ERR_AUTH_FAILED : PROXY_ERR_AUTH_METHOD_REJECTED);
     case 502: // Bad Gateway
     case 503: // Service Unavailable

@@ -210,6 +210,7 @@ typedef PACK_ON struct zdtun_5tuple {
  * @brief represents a connection in zdtun
  */
 typedef struct zdtun_conn zdtun_conn_t;
+typedef struct zdtun_proxy zdtun_proxy_t;
 
 #define ZDTUN_PKT_IS_FRAGMENT 1
 #define ZDTUN_PKT_IS_FIRST_FRAGMENT 2
@@ -514,41 +515,35 @@ const char* zdtun_proto2str(int ipproto);
 const char* zdtun_conn_status2str(zdtun_conn_status_t status);
 
 /*
- * Set a SOCKS5 proxy. Individual connections to proxy must be marked
- * by calling zdtun_conn_proxy. TCP and unicast UDP connections are supported,
+ * Add a SOCKS5 proxy. Individual connections to proxy must be marked
+ * by calling zdtun_conn_set_proxy with the proxy to use. TCP and unicast UDP connections are supported,
  * the latter requires a proxy which supports the UDP ASSOCIATE command.
- * zdtun_conn_proxy returns 1 if the connection will be proxied.
- * The proxy must be set before creating the connections.
+ * The returned proxy is freed by zdtun_finalize.
  */
-void zdtun_set_socks5_proxy(zdtun_t *tun, const zdtun_ip_t *proxy_ip, uint16_t proxy_port, uint8_t ipver);
+zdtun_proxy_t* zdtun_add_socks5_proxy(zdtun_t *tun, const zdtun_ip_t *proxy_ip, uint16_t proxy_port, uint8_t ipver);
 
 /*
- * Enable SOCKS5 username/password authentication
- */
-void zdtun_set_socks5_proxy_userpass(zdtun_t *tun, const char *username, const char *password);
-
-/*
- * Set an HTTP proxy, as an alternative to the SOCKS5 one. The connections are
+ * Add an HTTP proxy, see zdtun_add_socks5_proxy. The connections are
  * proxied via the CONNECT method, so only TCP and DNS over TCP are supported.
- * The proxy must be set before creating the connections.
  */
-void zdtun_set_http_proxy(zdtun_t *tun, const zdtun_ip_t *proxy_ip, uint16_t proxy_port, uint8_t ipver);
+zdtun_proxy_t* zdtun_add_http_proxy(zdtun_t *tun, const zdtun_ip_t *proxy_ip, uint16_t proxy_port, uint8_t ipver);
 
 /*
- * Enable HTTP proxy Basic authentication
+ * Enable username/password authentication on the proxy (Basic authentication for HTTP)
  */
-void zdtun_set_http_proxy_userpass(zdtun_t *tun, const char *username, const char *password);
+void zdtun_proxy_set_credentials(zdtun_proxy_t *proxy, const char *username, const char *password);
 
 /* Connection methods */
 void* zdtun_conn_get_userdata(const zdtun_conn_t *conn);
 void zdtun_conn_set_userdata(zdtun_conn_t *conn, void *userdata);
-uint8_t zdtun_conn_proxy(zdtun_conn_t *conn);
 
 /*
- * Proxify a UDP DNS connection, sending the DNS query over TCP.
- * Must be called before the first packet is forwarded.
+ * Proxify the connection. Must be called before the first packet is forwarded.
+ * If dns_over_tcp is set, the DNS queries of a UDP connection are sent over TCP. It must
+ * only be set on DNS connections, and it is ignored for TCP.
+ * Returns 1 if the connection will be proxied, 0 if not supported by the proxy.
  */
-uint8_t zdtun_conn_proxy_dns_over_tcp(zdtun_conn_t *conn);
+uint8_t zdtun_conn_set_proxy(zdtun_conn_t *conn, const zdtun_proxy_t *proxy, uint8_t dns_over_tcp);
 
 /*
  * Redirect the connection to the specified destination. If the connection is

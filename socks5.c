@@ -51,26 +51,16 @@ struct socks5_connect_reply {
 
 /* ******************************************************* */
 
-void zdtun_set_socks5_proxy(zdtun_t *tun, const zdtun_ip_t *proxy_ip,
+zdtun_proxy_t* zdtun_add_socks5_proxy(zdtun_t *tun, const zdtun_ip_t *proxy_ip,
         uint16_t proxy_port, uint8_t ipver) {
-  set_proxy(tun, PROXY_SOCKS5, proxy_ip, proxy_port, ipver);
-}
-
-/* ******************************************************* */
-
-void zdtun_set_socks5_proxy_userpass(zdtun_t *tun, const char *username, const char *password) {
-  free(tun->socks5_user);
-  free(tun->socks5_pass);
-
-  tun->socks5_user = strdup(username);
-  tun->socks5_pass = strdup(password);
+  return add_proxy(tun, PROXY_SOCKS5, proxy_ip, proxy_port, ipver);
 }
 
 /* ******************************************************* */
 
 int socks5_connect(zdtun_conn_t *conn) {
   // ver, nauth, no_auth|username_password
-  uint8_t hello[] = {5, 1, conn->tun->socks5_user ? SOCKS5_AUTH_USERNAME_PASSWORD : 0};
+  uint8_t hello[] = {5, 1, conn->proxy->user ? SOCKS5_AUTH_USERNAME_PASSWORD : 0};
 
   if(send(conn->sock, hello, 3, 0) < 0)
     return close_with_socket_error(conn, "SOCKS5_HELLO send");
@@ -86,9 +76,9 @@ int socks5_connect(zdtun_conn_t *conn) {
 
 // Client auth request - https://datatracker.ietf.org/doc/html/rfc1929
 static int socks5_auth(zdtun_conn_t *conn) {
-  zdtun_t *tun = conn->tun;
-  int user_len = strlen(tun->socks5_user);
-  int pass_len = strlen(tun->socks5_pass);
+  const zdtun_proxy_t *proxy = conn->proxy;
+  int user_len = strlen(proxy->user);
+  int pass_len = strlen(proxy->pass);
   int i = 0;
 
   uint8_t auth_req[3 + user_len + pass_len];
@@ -96,11 +86,11 @@ static int socks5_auth(zdtun_conn_t *conn) {
   auth_req[i++] = 1;
 
   auth_req[i++] = user_len;
-  memcpy(auth_req + i, tun->socks5_user, user_len);
+  memcpy(auth_req + i, proxy->user, user_len);
   i += user_len;
 
   auth_req[i++] = pass_len;
-  memcpy(auth_req + i, tun->socks5_pass, pass_len);
+  memcpy(auth_req + i, proxy->pass, pass_len);
   i += pass_len;
 
   if(send(conn->sock, auth_req, i, 0) < 0)
@@ -180,7 +170,7 @@ static int handle_socks5_reply(zdtun_conn_t *conn, char *data, int len) {
       return close_with_proxy_error(conn, PROXY_ERR_INVALID_REPLY);
 
     if(reply->cauth != 0) {
-      if((reply->cauth == SOCKS5_AUTH_USERNAME_PASSWORD) && conn->tun->socks5_user)
+      if((reply->cauth == SOCKS5_AUTH_USERNAME_PASSWORD) && conn->proxy->user)
         return socks5_auth(conn);
 
       error("SOCKS5 bad auth: %d", reply->cauth);
@@ -381,8 +371,8 @@ static int socks5_udp_established(zdtun_conn_t *conn) {
 
   // An unspecified address means the address of the proxy
   if(!memcmp(&relay_ip, unspecified, ip_len)) {
-    relay_ip = tun->proxy.ip;
-    ipver = tun->proxy.ipver;
+    relay_ip = conn->proxy->addr.ip;
+    ipver = conn->proxy->addr.ipver;
   }
 
   struct sockaddr_in6 relay_addr = {0};

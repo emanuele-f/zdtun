@@ -2,7 +2,7 @@
  * Zero Dep Tunnel: VPN library without dependencies
  * ----------------------------------------------------------------------------
  *
- * Copyright (C) 2021 - Emanuele Faranda
+ * Copyright (C) 2021-26 - Emanuele Faranda
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU Lesser General Public License as published by
@@ -68,7 +68,7 @@
 
 static int tun_fd;
 static uint8_t running;
-static uint8_t proxy_ipver = 0;
+static zdtun_proxy_t *proxy = NULL;
 
 /* ******************************************************* */
 
@@ -117,8 +117,8 @@ static zdtun_conn_t* data_out(zdtun_t *tun, const char *pkt_buf, int pkt_len) {
     return NULL;
   }
 
-  if((proxy_ipver != 0) && (pkt.tuple.ipproto == IPPROTO_TCP))
-    zdtun_conn_proxy(conn);
+  if(proxy && (pkt.tuple.ipproto == IPPROTO_TCP))
+    zdtun_conn_set_proxy(conn, proxy, 0);
 
   if(zdtun_forward(conn, &pkt) != 0) {
     error("zdtun_forward failed");
@@ -254,6 +254,7 @@ int main(int argc, char **argv) {
   zdtun_t *tun;
   time_t last_purge;
   zdtun_ip_t proxy_ip = {0};
+  uint8_t proxy_ipver = 0;
   int proxy_port = 0;
 
   zdtun_callbacks_t callbacks = {
@@ -289,7 +290,7 @@ int main(int argc, char **argv) {
     fatal("zdtun_init failed");
 
   if(proxy_ipver != 0)
-    zdtun_set_socks5_proxy(tun, &proxy_ip, proxy_port, proxy_ipver);
+    proxy = zdtun_add_socks5_proxy(tun, &proxy_ip, proxy_port, proxy_ipver);
 
   setup_zdtun_routing();
   signal(SIGPIPE, SIG_IGN);

@@ -154,6 +154,7 @@ set(STACK_TESTS
   http_proxy_udp_not_proxied
   http_proxy_dns_over_tcp_dnat
   http_proxy_dns_over_tcp_refused
+  multiple_proxies
 )
 
 foreach(TEST_NAME ${STACK_TESTS})
