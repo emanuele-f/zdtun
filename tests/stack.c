@@ -950,7 +950,7 @@ static void test_socks5_server_close_during_handshake() {
   assert(ctx.num_rsts == 1);
   assert(ctx.last_ack == (CLIENT_ISN + 1));
   assert(ctx.num_closes == 1);
-  assert(ctx.close_status == CONN_STATUS_SOCKS5_ERROR);
+  assert(ctx.close_status == CONN_STATUS_PROXY_ERROR);
 
   test_teardown(&ctx);
 }
@@ -1768,7 +1768,7 @@ static void test_socks5_udp_associate_refused() {
   socks5_udp_handshake(&ctx, SOCKS5_CMD_NOT_SUPPORTED, SERVER_IP, 0, 0);
 
   assert(ctx.num_closes == 1);
-  assert(ctx.close_status == CONN_STATUS_SOCKS5_ERROR);
+  assert(ctx.close_status == CONN_STATUS_PROXY_ERROR);
   assert(ctx.rx_len == 0);
 
   test_teardown(&ctx);
@@ -2260,7 +2260,7 @@ static void test_socks5_dns_over_tcp_refused() {
 
   assert(ctx.rx_len == 0);
   assert(ctx.num_closes == 1);
-  assert(ctx.close_status == CONN_STATUS_SOCKS5_ERROR);
+  assert(ctx.close_status == CONN_STATUS_PROXY_ERROR);
 
   test_teardown(&ctx);
 }
@@ -2315,6 +2315,355 @@ static void test_socks5_dns_over_tcp_invalid_messages() {
   assert(ctx.rx_len == 0);
   assert(ctx.num_closes == 1);
   assert(ctx.close_status == CONN_STATUS_ERROR);
+
+  test_teardown(&ctx);
+}
+
+/* ******************************************************* */
+
+// Creates a client connection via HTTP proxy
+static zdtun_conn_t* http_proxy_conn(test_ctx_t *ctx, uint8_t ipproto) {
+  zdtun_ip_t proxy_ip = {0};
+
+  proxy_ip.ip4 = inet_addr(SERVER_IP);
+  zdtun_set_http_proxy(ctx->tun, &proxy_ip, htons(ctx->server_port), 4);
+
+  if(ipproto == IPPROTO_UDP)
+    ctx->server_port = 53;
+
+  zdtun_conn_t *conn = create_client_conn(ctx, ipproto);
+  assert((ipproto == IPPROTO_UDP) ? zdtun_conn_proxy_dns_over_tcp(conn) : zdtun_conn_proxy(conn));
+
+  return conn;
+}
+
+/* ******************************************************* */
+
+// Accepts the HTTP proxy connection and verifies the CONNECT request
+static void http_proxy_accept(test_ctx_t *ctx, const char *dst, const char *headers) {
+  char expected[512], rx[512];
+  int len = snprintf(expected, sizeof(expected), "CONNECT %s HTTP/1.1\r\nHost: %s\r\n%s\r\n", dst, dst, headers);
+
+  accept_server_sock(ctx);
+  poll_events(ctx);
+
+  assert(recv(ctx->server_sock, rx, sizeof(rx), 0) == len);
+  assert(memcmp(rx, expected, len) == 0);
+}
+
+/* ******************************************************* */
+
+static void http_proxy_tcp_connect(test_ctx_t *ctx, const char *headers) {
+  char dst[64];
+
+  http_proxy_conn(ctx, IPPROTO_TCP);
+  client_syn_with_window(ctx, CLIENT_WINDOW);
+
+  snprintf(dst, sizeof(dst), (ctx->ipver == 4) ? "%s:%u" : "[%s]:%u",
+    (ctx->ipver == 4) ? SERVER_IP : SERVER_IP6, ctx->server_port);
+  http_proxy_accept(ctx, dst, headers);
+}
+
+/* ******************************************************* */
+
+static void assert_http_proxy_tcp_works(test_ctx_t *ctx) {
+  const char reply[] = "HTTP/1.1 200 Connection established\r\nVia: test\r\n\r\n";
+
+  http_proxy_tcp_connect(ctx, "");
+  server_send_chunks(ctx, (const uint8_t*) reply, sizeof(reply) - 2, sizeof(reply) - 2);
+  assert(!ctx->syn_ack_received);
+
+  server_send_chunks(ctx, (const uint8_t*) reply + sizeof(reply) - 2, 1, 1);
+  assert(ctx->syn_ack_received);
+  client_ack(ctx);
+
+  transfer_stream(ctx, STREAM_SIZE);
+  assert(client_received_stream(ctx, STREAM_SIZE));
+
+  assert_upload_delivered(ctx);
+  assert_connection_alive(ctx);
+
+  test_teardown(ctx);
+}
+
+/* ******************************************************* */
+
+static void test_http_proxy_connect() {
+  test_ctx_t ctx;
+
+  test_init(&ctx, on_send_client);
+  assert_http_proxy_tcp_works(&ctx);
+}
+
+/* ******************************************************* */
+
+static void test_ipv6_client_ipv4_http_proxy() {
+  test_ctx_t ctx;
+
+  test_init_ipv6(&ctx);
+  assert_http_proxy_tcp_works(&ctx);
+}
+
+/* ******************************************************* */
+
+static void test_http_proxy_split_reply() {
+  test_ctx_t ctx;
+  const char reply[] = "HTTP/1.0 200 OK\r\n\r\n";
+
+  test_init(&ctx, on_send_client);
+  http_proxy_tcp_connect(&ctx, "");
+
+  server_send_chunks(&ctx, (const uint8_t*) reply, sizeof(reply) - 2, 1);
+  assert(!ctx.syn_ack_received);
+
+  server_send_chunks(&ctx, (const uint8_t*) reply + sizeof(reply) - 2, 1, 1);
+  assert(ctx.syn_ack_received);
+  assert_connection_alive(&ctx);
+
+  test_teardown(&ctx);
+}
+
+/* ******************************************************* */
+
+// The server data in the same segment of the proxy reply must reach the client
+static void test_http_proxy_data_after_reply() {
+  test_ctx_t ctx;
+  const char reply[] = "HTTP/1.1 200 OK\r\n\r\nSSH-2.0\r\n\r\n";
+
+  test_init(&ctx, on_send_client);
+  http_proxy_tcp_connect(&ctx, "");
+
+  assert(send(ctx.server_sock, reply, sizeof(reply) - 1, 0) == (sizeof(reply) - 1));
+  process_events(&ctx);
+  assert(ctx.syn_ack_received);
+  assert(ctx.rx_len == 0);
+
+  client_ack(&ctx);
+  process_events(&ctx);
+  assert(ctx.rx_len == 11);
+  assert(memcmp(client_rx, "SSH-2.0\r\n\r\n", 11) == 0);
+
+  test_teardown(&ctx);
+}
+
+/* ******************************************************* */
+
+// The interim 1xx responses must be skipped
+static void test_http_proxy_interim_replies() {
+  const char reply[] = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: a\r\n\r\n"
+    "HTTP/1.1 200 OK\r\n\r\nSSH-2.0\r\n";
+  int reply_len = sizeof(reply) - 1;
+
+  // both in a single segment and split
+  for(int i = 0; i < 2; i++) {
+    test_ctx_t ctx;
+
+    test_init(&ctx, on_send_client);
+    http_proxy_tcp_connect(&ctx, "");
+
+    if(i == 0) {
+      assert(send(ctx.server_sock, reply, reply_len, 0) == reply_len);
+      process_all_events(&ctx);
+    } else
+      server_send_chunks(&ctx, (const uint8_t*) reply, reply_len - 9, 1);
+
+    assert(ctx.syn_ack_received);
+    client_ack(&ctx);
+
+    if(i == 0) {
+      process_events(&ctx);
+      assert(ctx.rx_len == 9);
+      assert(memcmp(client_rx, "SSH-2.0\r\n", 9) == 0);
+    }
+
+    assert(ctx.num_closes == 0);
+    test_teardown(&ctx);
+  }
+}
+
+/* ******************************************************* */
+
+static void test_http_proxy_auth() {
+  // the credentials cover all the base64 padding lengths
+  const char *credentials[][3] = {
+    {"user", "pass", "dXNlcjpwYXNz"},
+    {"user", "pass1", "dXNlcjpwYXNzMQ=="},
+    {"user", "pass12", "dXNlcjpwYXNzMTI="},
+  };
+
+  for(int i = 0; i < 3; i++) {
+    test_ctx_t ctx;
+    char header[128];
+
+    test_init(&ctx, on_send_client);
+    zdtun_set_http_proxy_userpass(ctx.tun, credentials[i][0], credentials[i][1]);
+
+    snprintf(header, sizeof(header), "Proxy-Authorization: Basic %s\r\n", credentials[i][2]);
+    http_proxy_tcp_connect(&ctx, header);
+
+    test_teardown(&ctx);
+  }
+}
+
+/* ******************************************************* */
+
+static void assert_http_proxy_error(const char *user, const char *reply,
+        zdtun_conn_status_t status, zdtun_proxy_error_t err) {
+  test_ctx_t ctx;
+
+  test_init(&ctx, on_send_client);
+
+  if(user)
+    zdtun_set_http_proxy_userpass(ctx.tun, user, "");
+
+  zdtun_conn_t *conn = http_proxy_conn(&ctx, IPPROTO_TCP);
+  client_syn_with_window(&ctx, CLIENT_WINDOW);
+  accept_server_sock(&ctx);
+  poll_events(&ctx);
+
+  // avoid a TCP reset, which would be caused by the unread request
+  char rx[512];
+  assert(recv(ctx.server_sock, rx, sizeof(rx), 0) > 0);
+
+  if(reply) {
+    assert(send(ctx.server_sock, reply, strlen(reply), 0) == strlen(reply));
+    process_all_events(&ctx);
+  } else
+    close_server_socket(&ctx);
+
+  assert(!ctx.syn_ack_received);
+  assert(ctx.num_rsts == 1);
+  assert(ctx.num_closes == 1);
+  assert(ctx.close_status == status);
+  assert(zdtun_conn_get_proxy_error(conn) == err);
+
+  test_teardown(&ctx);
+}
+
+/* ******************************************************* */
+
+static void test_http_proxy_errors() {
+  assert_http_proxy_error(NULL, "HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\n\r\nno",
+    CONN_STATUS_PROXY_ERROR, PROXY_ERR_NOT_ALLOWED_BY_RULESET);
+  assert_http_proxy_error(NULL, "HTTP/1.1 407 Auth\r\n\r\n",
+    CONN_STATUS_PROXY_ERROR, PROXY_ERR_AUTH_METHOD_REJECTED);
+  assert_http_proxy_error("user", "HTTP/1.1 407 Auth\r\n\r\n",
+    CONN_STATUS_PROXY_ERROR, PROXY_ERR_AUTH_FAILED);
+  assert_http_proxy_error(NULL, "HTTP/1.1 502 Bad Gateway\r\n\r\n",
+    CONN_STATUS_UNREACHABLE, PROXY_ERR_HOST_UNREACHABLE);
+  assert_http_proxy_error(NULL, "HTTP/1.1 500 Error\r\n\r\n",
+    CONN_STATUS_PROXY_ERROR, PROXY_ERR_GENERAL_FAILURE);
+  assert_http_proxy_error(NULL, "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 403 Forbidden\r\n\r\n",
+    CONN_STATUS_PROXY_ERROR, PROXY_ERR_NOT_ALLOWED_BY_RULESET);
+  assert_http_proxy_error(NULL, "HTTP/1.1 101 Switching Protocols\r\n\r\n",
+    CONN_STATUS_PROXY_ERROR, PROXY_ERR_GENERAL_FAILURE);
+  assert_http_proxy_error(NULL, "\x05\xff",
+    CONN_STATUS_PROXY_ERROR, PROXY_ERR_INVALID_REPLY);
+  assert_http_proxy_error(NULL, "HTTP/1.1\r\n\r\n",
+    CONN_STATUS_PROXY_ERROR, PROXY_ERR_INVALID_REPLY);
+  assert_http_proxy_error(NULL, "HTTP/1.1x200 OK\r\n\r\n",
+    CONN_STATUS_PROXY_ERROR, PROXY_ERR_INVALID_REPLY);
+  assert_http_proxy_error(NULL, "HTTP/1.1 2000 OK\r\n\r\n",
+    CONN_STATUS_PROXY_ERROR, PROXY_ERR_INVALID_REPLY);
+  // no reason phrase
+  assert_http_proxy_error(NULL, "HTTP/1.1 403\r\n\r\n",
+    CONN_STATUS_PROXY_ERROR, PROXY_ERR_NOT_ALLOWED_BY_RULESET);
+  assert_http_proxy_error(NULL, NULL,
+    CONN_STATUS_PROXY_ERROR, PROXY_ERR_CONNECTION_CLOSED);
+}
+
+/* ******************************************************* */
+
+static void test_http_proxy_endless_reply() {
+  test_ctx_t ctx;
+  char data[1000];
+
+  test_init(&ctx, on_send_client);
+  http_proxy_tcp_connect(&ctx, "");
+
+  assert(send(ctx.server_sock, "HTTP/1.1 200 OK\r\n", 17, 0) == 17);
+  memset(data, 'a', sizeof(data));
+
+  for(int i = 0; (i < 20) && (ctx.num_closes == 0); i++) {
+    assert(send(ctx.server_sock, data, sizeof(data), 0) == sizeof(data));
+    process_all_events(&ctx);
+  }
+
+  assert(ctx.num_closes == 1);
+  assert(ctx.close_status == CONN_STATUS_PROXY_ERROR);
+
+  test_teardown(&ctx);
+}
+
+/* ******************************************************* */
+
+static void test_http_proxy_udp_not_proxied() {
+  test_ctx_t ctx;
+  zdtun_ip_t proxy_ip = {0};
+
+  test_init(&ctx, on_send_client);
+
+  proxy_ip.ip4 = inet_addr(SERVER_IP);
+  zdtun_set_http_proxy(ctx.tun, &proxy_ip, htons(ctx.server_port), 4);
+  assert(zdtun_conn_proxy(create_client_conn(&ctx, IPPROTO_UDP)) == 0);
+
+  test_teardown(&ctx);
+}
+
+/* ******************************************************* */
+
+static void test_http_proxy_dns_over_tcp_dnat() {
+  test_ctx_t ctx;
+  zdtun_ip_t dnat_ip = {0};
+  const char proxy_reply[] = "HTTP/1.1 200 OK\r\n\r\n";
+  uint8_t query[DNS_MAX_QUERY_LEN];
+  uint8_t reply[2 + 100];
+
+  test_init(&ctx, on_send_client);
+
+  dnat_ip.ip4 = inet_addr(DNAT_IP);
+  zdtun_conn_dnat(http_proxy_conn(&ctx, IPPROTO_UDP), &dnat_ip, htons(53), 4);
+
+  int len = build_dns_query(query, 1, 0);
+  client_send_udp(&ctx, (char*) query, len);
+  http_proxy_accept(&ctx, DNAT_IP ":53", "");
+
+  server_send_chunks(&ctx, (const uint8_t*) proxy_reply, sizeof(proxy_reply) - 1, sizeof(proxy_reply) - 1);
+  server_recv_dns_query(&ctx, query, len);
+
+  build_dns_reply(reply, query, len, 100);
+  server_send_chunks(&ctx, reply, sizeof(reply), sizeof(reply));
+
+  assert(ctx.rx_len == 100);
+  assert(memcmp(client_rx, reply + 2, 100) == 0);
+
+  test_teardown(&ctx);
+}
+
+/* ******************************************************* */
+
+static void test_http_proxy_dns_over_tcp_refused() {
+  test_ctx_t ctx;
+  const char proxy_reply[] = "HTTP/1.1 403 Forbidden\r\n\r\n";
+  uint8_t query[DNS_MAX_QUERY_LEN];
+
+  test_init(&ctx, on_send_client);
+  zdtun_conn_t *conn = http_proxy_conn(&ctx, IPPROTO_UDP);
+
+  // both queries are queued during the handshake
+  for(int i = 1; i <= 2; i++) {
+    int len = build_dns_query(query, i, 0);
+    client_send_udp(&ctx, (char*) query, len);
+  }
+
+  http_proxy_accept(&ctx, SERVER_IP ":53", "");
+  assert(send(ctx.server_sock, proxy_reply, sizeof(proxy_reply) - 1, 0) == (sizeof(proxy_reply) - 1));
+  process_all_events(&ctx);
+
+  assert(ctx.rx_len == 0);
+  assert(ctx.num_closes == 1);
+  assert(ctx.close_status == CONN_STATUS_PROXY_ERROR);
+  assert(zdtun_conn_get_proxy_error(conn) == PROXY_ERR_NOT_ALLOWED_BY_RULESET);
 
   test_teardown(&ctx);
 }
@@ -2381,6 +2730,17 @@ static const test_t tests[] = {
   {"socks5_dns_over_tcp_refused", test_socks5_dns_over_tcp_refused},
   {"socks5_dns_over_tcp_server_close", test_socks5_dns_over_tcp_server_close},
   {"socks5_dns_over_tcp_invalid_messages", test_socks5_dns_over_tcp_invalid_messages},
+  {"http_proxy_connect", test_http_proxy_connect},
+  {"ipv6_client_ipv4_http_proxy", test_ipv6_client_ipv4_http_proxy},
+  {"http_proxy_split_reply", test_http_proxy_split_reply},
+  {"http_proxy_data_after_reply", test_http_proxy_data_after_reply},
+  {"http_proxy_interim_replies", test_http_proxy_interim_replies},
+  {"http_proxy_auth", test_http_proxy_auth},
+  {"http_proxy_errors", test_http_proxy_errors},
+  {"http_proxy_endless_reply", test_http_proxy_endless_reply},
+  {"http_proxy_udp_not_proxied", test_http_proxy_udp_not_proxied},
+  {"http_proxy_dns_over_tcp_dnat", test_http_proxy_dns_over_tcp_dnat},
+  {"http_proxy_dns_over_tcp_refused", test_http_proxy_dns_over_tcp_refused},
 };
 
 /* ******************************************************* */

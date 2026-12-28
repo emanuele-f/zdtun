@@ -24,6 +24,8 @@
 #include "zdtun.h"
 #include "utils.h"
 #include "socks5.h"
+#include "http_proxy.h"
+#include "proxy_udp.h"
 #include "dns_tcp.h"
 #include "third_party/uthash.h"
 #include "third_party/net_headers.h"
@@ -69,7 +71,7 @@ typedef struct tcp_data {
   char data[];
 } tcp_data_t;
 
-// A client datagram, queued until the SOCKS5 UDP association is established
+// A client datagram, queued until the proxy handshake is completed
 typedef struct udp_data {
   struct udp_data* next;
   uint16_t len;
@@ -94,6 +96,7 @@ typedef enum {
   PROXY_NONE = 0,
   PROXY_DNAT,
   PROXY_SOCKS5,
+  PROXY_HTTP,
 } proxy_mode_t;
 
 typedef struct {
@@ -114,9 +117,10 @@ typedef struct zdtun_conn {
 
   proxy_t *dnat;
   proxy_mode_t proxy_mode;
-  socks5_status_t socks5_status;
-  uint8_t socks5_skip;
-  zdtun_socks5_error_t socks5_error;
+  proxy_mode_t tun_proxy_mode; // the proxy to use if proxied, see zdtun_conn_proxy
+  zdtun_proxy_error_t proxy_error;
+  socks5_state_t socks5;
+  http_proxy_state_t http_proxy;
 
   union {
     struct {
@@ -136,7 +140,7 @@ typedef struct zdtun_conn {
       };
     } tcp;
 
-    // Only used with SOCKS5, where conn->sock is the TCP connection to the proxy
+    // Only used with a proxy, where conn->sock is the TCP connection to the proxy
     struct {
       socket_t relay_sock;     // the UDP socket to the proxy relay
       udp_data_t *tx_queue;    // client datagrams to send once the association is established
@@ -177,10 +181,12 @@ typedef struct zdtun_t {
   ip_frag_ports_t id2ports[65536];
   char reply_buf[REPLY_BUF_SIZE];
 
-  proxy_t socks5;
+  proxy_t proxy;
+  proxy_mode_t proxy_mode;
 
   char *socks5_user;
   char *socks5_pass;
+  char *http_proxy_auth;
 
   zdtun_conn_t *conn_table;
   udp_mapping_t *udp_mappings;
@@ -231,11 +237,23 @@ void zdtun_fds(zdtun_t *tun, int *max_fd, fd_set *rdfd, fd_set *wrfd) {
 
 /* ******************************************************* */
 
+static uint8_t is_proxied(const zdtun_conn_t *conn) {
+  return (conn->proxy_mode == PROXY_SOCKS5) || (conn->proxy_mode == PROXY_HTTP);
+}
+
+/* ******************************************************* */
+
+static uint8_t proxy_in_progress(const zdtun_conn_t *conn) {
+  return socks5_in_progress(conn) || http_proxy_in_progress(conn);
+}
+
+/* ******************************************************* */
+
 static uint8_t sock_ipver(zdtun_t *tun, zdtun_conn_t *conn) {
   if(conn->proxy_mode == PROXY_DNAT)
     return conn->dnat->ipver;
-  else if(conn->proxy_mode == PROXY_SOCKS5)
-    return tun->socks5.ipver;
+  else if(is_proxied(conn))
+    return tun->proxy.ipver;
   else
     return conn->tuple.ipver;
 }
@@ -363,6 +381,14 @@ static int close_with_socket_error(zdtun_t *tun, zdtun_conn_t *conn, const char 
 
 /* ******************************************************* */
 
+static int close_with_proxy_error(zdtun_t *tun, zdtun_conn_t *conn, zdtun_proxy_error_t err) {
+  conn->proxy_error = err;
+  zdtun_conn_close(tun, conn, CONN_STATUS_PROXY_ERROR);
+  return -1;
+}
+
+/* ******************************************************* */
+
 void* zdtun_userdata(zdtun_t *tun) {
   return(tun->user_data);
 }
@@ -382,21 +408,12 @@ static time_t zdtun_now(zdtun_t *tun) {
 
 /* ******************************************************* */
 
-void zdtun_set_socks5_proxy(zdtun_t *tun, const zdtun_ip_t *proxy_ip,
+static void set_proxy(zdtun_t *tun, proxy_mode_t mode, const zdtun_ip_t *proxy_ip,
         uint16_t proxy_port, uint8_t ipver) {
-  tun->socks5.ip = *proxy_ip;
-  tun->socks5.port = proxy_port;
-  tun->socks5.ipver = ipver;
-}
-
-/* ******************************************************* */
-
-void zdtun_set_socks5_userpass(zdtun_t *tun, const char *username, const char *password) {
-  free(tun->socks5_user);
-  free(tun->socks5_pass);
-
-  tun->socks5_user = strdup(username);
-  tun->socks5_pass = strdup(password);
+  tun->proxy_mode = mode;
+  tun->proxy.ip = *proxy_ip;
+  tun->proxy.port = proxy_port;
+  tun->proxy.ipver = ipver;
 }
 
 /* ******************************************************* */
@@ -424,8 +441,8 @@ zdtun_conn_status_t zdtun_conn_get_status(const zdtun_conn_t *conn) {
 int zdtun_conn_get_error(const zdtun_conn_t *conn) {
   return conn->error;
 }
-zdtun_socks5_error_t zdtun_conn_get_socks5_error(const zdtun_conn_t *conn) {
-  return conn->socks5_error;
+zdtun_proxy_error_t zdtun_conn_get_proxy_error(const zdtun_conn_t *conn) {
+  return conn->proxy_error;
 }
 
 
@@ -445,10 +462,11 @@ static int is_broadcast_or_multicast(const zdtun_5tuple_t *tuple) {
 }
 
 uint8_t zdtun_conn_proxy(zdtun_conn_t *conn) {
-  // A SOCKS5 relay only reaches unicast destinations
-  if((conn->tuple.ipproto == IPPROTO_TCP) ||
-      ((conn->tuple.ipproto == IPPROTO_UDP) && !is_broadcast_or_multicast(&conn->tuple))) {
-    conn->proxy_mode = PROXY_SOCKS5;
+  // UDP requires a SOCKS5 relay, which only reaches unicast destinations
+  if(((conn->tuple.ipproto == IPPROTO_TCP) && (conn->tun_proxy_mode != PROXY_NONE)) ||
+      ((conn->tuple.ipproto == IPPROTO_UDP) && (conn->tun_proxy_mode == PROXY_SOCKS5) &&
+        !is_broadcast_or_multicast(&conn->tuple))) {
+    conn->proxy_mode = conn->tun_proxy_mode;
     return 1;
   }
 
@@ -456,9 +474,11 @@ uint8_t zdtun_conn_proxy(zdtun_conn_t *conn) {
 }
 
 uint8_t zdtun_conn_proxy_dns_over_tcp(zdtun_conn_t *conn) {
-  if((conn->tuple.ipproto != IPPROTO_UDP) || !zdtun_conn_proxy(conn))
+  if((conn->tuple.ipproto != IPPROTO_UDP) || (conn->tun_proxy_mode == PROXY_NONE) ||
+      is_broadcast_or_multicast(&conn->tuple))
     return 0;
 
+  conn->proxy_mode = conn->tun_proxy_mode;
   conn->udp.dns_over_tcp = 1;
   return 1;
 }
@@ -476,8 +496,8 @@ void zdtun_conn_dnat(zdtun_conn_t *conn, const zdtun_ip_t *proxy_ip, uint16_t pr
 
   conn->dnat = proxy;
 
-  // With SOCKS5, the proxy is asked to connect to the DNAT destination
-  if(conn->proxy_mode != PROXY_SOCKS5)
+  // If proxied, the proxy is asked to connect to the DNAT destination
+  if(!is_proxied(conn))
     conn->proxy_mode = PROXY_DNAT;
 }
 
@@ -525,6 +545,7 @@ void zdtun_finalize(zdtun_t *tun) {
 
   free(tun->socks5_user);
   free(tun->socks5_pass);
+  free(tun->http_proxy_auth);
   free(tun);
 }
 
@@ -744,8 +765,8 @@ void zdtun_conn_close(zdtun_t *tun, zdtun_conn_t *conn, zdtun_conn_status_t stat
   if(conn->status >= CONN_STATUS_CLOSED)
     return;
 
-  // A SOCKS5 relay port is picked by the proxy, so no mapping is used for it
-  if((conn->tuple.ipproto == IPPROTO_UDP) && (conn->proxy_mode != PROXY_SOCKS5)) {
+  // Proxied connections do not use a mapping, see bind_and_connect_udp
+  if((conn->tuple.ipproto == IPPROTO_UDP) && !is_proxied(conn)) {
     udp_mapping_t *mapping;
     uint32_t key = udp_mapping_key(&conn->tuple);
 
@@ -881,10 +902,11 @@ static int tcp_socket_syn(zdtun_t *tun, zdtun_conn_t *conn) {
   FD_CLR(conn->sock, &tun->write_fds);
   conn->status = CONN_STATUS_CONNECTED;
 
-  if(conn->proxy_mode == PROXY_SOCKS5) {
-    // wait before sending the SYN+ACK
+  // If proxied, wait for the proxy handshake before sending the SYN+ACK
+  if(conn->proxy_mode == PROXY_SOCKS5)
     return socks5_connect(tun, conn);
-  }
+  else if(conn->proxy_mode == PROXY_HTTP)
+    return http_proxy_connect(tun, conn);
 
   return send_syn_ack(tun, conn);
 }
@@ -917,7 +939,7 @@ zdtun_conn_t* zdtun_lookup(zdtun_t *tun, const zdtun_5tuple_t *tuple, uint8_t cr
 
   if(!conn && create) {
     // A SOCKS5 UDP connection needs 2 sockets (TCP control and UDP relay)
-    int needed_sockets = ((tuple->ipproto == IPPROTO_UDP) && tun->socks5.ipver) ? 2 : 1;
+    int needed_sockets = ((tuple->ipproto == IPPROTO_UDP) && (tun->proxy_mode == PROXY_SOCKS5)) ? 2 : 1;
 
     if((tun->stats.num_open_sockets + tun->reserved_sockets + needed_sockets) > MAX_NUM_SOCKETS) {
       debug("Force purge!");
@@ -928,6 +950,7 @@ zdtun_conn_t* zdtun_lookup(zdtun_t *tun, const zdtun_5tuple_t *tuple, uint8_t cr
     safe_alloc(conn, zdtun_conn_t);
     conn->sock = INVALID_SOCKET;
     conn->tuple = *tuple;
+    conn->tun_proxy_mode = tun->proxy_mode;
     conn->tstamp = zdtun_now(tun);
 
     if(conn->tuple.ipproto == IPPROTO_UDP)
@@ -1273,8 +1296,8 @@ static void fill_conn_sockaddr(zdtun_t *tun, zdtun_conn_t *conn,
 
   if(conn->proxy_mode == PROXY_DNAT)
     proxy = conn->dnat;
-  else if(conn->proxy_mode == PROXY_SOCKS5)
-    proxy = &tun->socks5;
+  else if(is_proxied(conn))
+    proxy = &tun->proxy;
   else
     proxy = NULL;
 
@@ -1398,7 +1421,7 @@ static void update_tcp_window(zdtun_t *tun, zdtun_conn_t *conn, const struct tcp
 
 /* ******************************************************* */
 
-// Connects conn->sock to the server, or to the SOCKS5 proxy. The connect
+// Connects conn->sock to the server, or to the proxy. The connect
 // may complete asynchronously, see handle_tcp_connect_async
 static int connect_tcp_socket(zdtun_t *tun, zdtun_conn_t *conn) {
   struct sockaddr_in6 servaddr = {0};
@@ -1552,7 +1575,7 @@ static int handle_tcp_fwd(zdtun_t *tun, const zdtun_pkt_t *pkt,
     // to avoid ACK loops
     if(((data->th_flags & (TH_RST | TH_SYN | TH_ACK)) == TH_ACK) &&
         ((pkt->l7_len > 0) || (data->th_flags & TH_FIN)) &&
-        !socks5_in_progress(conn)) {
+        !proxy_in_progress(conn)) {
       build_reply_tcpip(tun, conn, TH_ACK, 0, 0);
       return send_to_client(tun, conn, TCP_HEADER_LEN);
     }
@@ -1560,11 +1583,11 @@ static int handle_tcp_fwd(zdtun_t *tun, const zdtun_pkt_t *pkt,
     return 0;
   }
 
-  if(socks5_in_progress(conn)) {
-    error("Got data while SOCKS5 in progress (status: %d, %d bytes, TCP flags: %d)",
-        conn->socks5_status, pkt->l7_len, data->th_flags);
+  if(proxy_in_progress(conn)) {
+    error("Got data while proxy handshake in progress (%d bytes, TCP flags: %d)",
+        pkt->l7_len, data->th_flags);
 
-    zdtun_conn_close(tun, conn, CONN_STATUS_SOCKS5_ERROR);
+    zdtun_conn_close(tun, conn, CONN_STATUS_ERROR);
     return -1;
   }
 
@@ -1746,7 +1769,7 @@ static int handle_udp_fwd(zdtun_t *tun, const zdtun_pkt_t *pkt, zdtun_conn_t *co
   uint8_t ipver = sock_ipver(tun, conn);
   int family = (ipver == 4) ? PF_INET : PF_INET6;
 
-  // Must precede the SOCKS5 handling, as the proxy cannot reach such addresses either
+  // Must precede the proxy handling, as the proxy cannot reach such addresses either
   if((conn->status == CONN_STATUS_NEW) && !conn->dnat &&
       (conn->tuple.ipver == 6) && is_ipv6_scoped_addr(conn->tuple.dst_ip.ip6.s6_addr)) {
     debug("Dropping UDP6 packet to a link-local scoped address");
@@ -1754,8 +1777,8 @@ static int handle_udp_fwd(zdtun_t *tun, const zdtun_pkt_t *pkt, zdtun_conn_t *co
     return 0;
   }
 
-  if(conn->proxy_mode == PROXY_SOCKS5)
-    return handle_socks5_udp_fwd(tun, pkt, conn);
+  if(is_proxied(conn))
+    return handle_proxied_udp_fwd(tun, pkt, conn);
 
   if(conn->status == CONN_STATUS_NEW) {
     debug("Allocating new UDP socket for port %d", ntohs(data->uh_sport));
@@ -2009,14 +2032,20 @@ static int handle_icmp_reply(zdtun_t *tun, zdtun_conn_t *conn) {
 
 /* ******************************************************* */
 
-// The SOCKS5 handshake is not delivered to the client, so its window does not apply
+// The proxy handshake is not delivered to the client, so its window does not apply
 static int tcp_recv_size(const zdtun_conn_t *conn) {
-  return socks5_in_progress(conn) ? conn->tcp.mss : min(conn->tcp.window_size, conn->tcp.mss);
+  return proxy_in_progress(conn) ? conn->tcp.mss : min(conn->tcp.window_size, conn->tcp.mss);
 }
 
 /* ******************************************************* */
 
 static int handle_tcp_reply(zdtun_t *tun, zdtun_conn_t *conn) {
+  if(http_proxy_in_progress(conn))
+    return handle_http_proxy_reply(tun, conn);
+
+  if(socks5_in_progress(conn))
+    return handle_socks5_tcp_reply(tun, conn);
+
   int iphdr_len = zdtun_iphdr_len(tun, conn);
   char *payload_ptr = tun->reply_buf + iphdr_len + TCP_HEADER_LEN;
   int to_recv = tcp_recv_size(conn);
@@ -2028,12 +2057,6 @@ static int handle_tcp_reply(zdtun_t *tun, zdtun_conn_t *conn) {
     return close_with_socket_error(tun, conn, "TCP recv");
   else if(l4_len == 0) {
     debug("Server socket closed");
-
-    if(socks5_in_progress(conn)) {
-      // The client is still waiting for the SYN+ACK, so it only accepts a RST
-      error("SOCKS5 server closed the connection during the handshake");
-      return close_with_socks5_error(tun, conn, SOCKS5_ERR_CONNECTION_CLOSED);
-    }
 
     if(!conn->tcp.fin_ack_sent) {
       if(tcp_socket_fin_ack(tun, conn) != 0)
@@ -2054,20 +2077,6 @@ static int handle_tcp_reply(zdtun_t *tun, zdtun_conn_t *conn) {
     // Both the client and the server have closed, terminate the connection
     zdtun_conn_close(tun, conn, CONN_STATUS_CLOSED);
     return 0;
-  }
-
-  if(socks5_in_progress(conn)) {
-    int rv = handle_socks5_reply(tun, conn, payload_ptr, l4_len);
-
-    if(rv != 0)
-      return(rv);
-
-    if(conn->socks5_status == SOCKS5_ESTABLISHED) {
-      // SOCKS5 handshake completed, send the SYN+ACK
-      rv = send_syn_ack(tun, conn);
-    }
-
-    return rv;
   }
 
   if(conn->tcp.window_size < l4_len) {
@@ -2258,8 +2267,8 @@ int zdtun_handle_fd(zdtun_t *tun, const fd_set *rd_fds, const fd_set *wr_fds) {
     if(conn->sock == INVALID_SOCKET)
       continue;
 
-    if((ipproto == IPPROTO_UDP) && (conn->proxy_mode == PROXY_SOCKS5)) {
-      if((rv = handle_socks5_udp_fd(tun, conn, rd_fds, wr_fds)) != 0)
+    if((ipproto == IPPROTO_UDP) && is_proxied(conn)) {
+      if((rv = handle_proxied_udp_fd(tun, conn, rd_fds, wr_fds)) != 0)
         break;
 
       continue;
@@ -2440,12 +2449,14 @@ const char* zdtun_conn_status2str(zdtun_conn_status_t status) {
       return "RESET";
     case CONN_STATUS_UNREACHABLE:
       return "UNREACHABLE";
-    case CONN_STATUS_SOCKS5_ERROR:
-      return "SOCKS5_ERROR";
+    case CONN_STATUS_PROXY_ERROR:
+      return "PROXY_ERROR";
   }
 
   return "UNKNOWN";
 }
 
 #include "socks5.c"
+#include "http_proxy.c"
+#include "proxy_udp.c"
 #include "dns_tcp.c"

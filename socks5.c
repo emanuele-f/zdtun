@@ -26,7 +26,6 @@
 // See https://en.wikipedia.org/wiki/SOCKS#SOCKS5
 
 #define SOCKS5_AUTH_USERNAME_PASSWORD 0x02
-#define SOCKS5_UDP_MAX_QUEUED 16
 #define SOCKS5_UDP_MAX_HEADER_LEN 22
 
 PACK_ON
@@ -52,10 +51,19 @@ struct socks5_connect_reply {
 
 /* ******************************************************* */
 
-int close_with_socks5_error(zdtun_t *tun, zdtun_conn_t *conn, zdtun_socks5_error_t err) {
-  conn->socks5_error = err;
-  zdtun_conn_close(tun, conn, CONN_STATUS_SOCKS5_ERROR);
-  return -1;
+void zdtun_set_socks5_proxy(zdtun_t *tun, const zdtun_ip_t *proxy_ip,
+        uint16_t proxy_port, uint8_t ipver) {
+  set_proxy(tun, PROXY_SOCKS5, proxy_ip, proxy_port, ipver);
+}
+
+/* ******************************************************* */
+
+void zdtun_set_socks5_proxy_userpass(zdtun_t *tun, const char *username, const char *password) {
+  free(tun->socks5_user);
+  free(tun->socks5_pass);
+
+  tun->socks5_user = strdup(username);
+  tun->socks5_pass = strdup(password);
 }
 
 /* ******************************************************* */
@@ -69,7 +77,7 @@ int socks5_connect(zdtun_t *tun, zdtun_conn_t *conn) {
 
   //debug("SOCKS5_HELLO sent");
 
-  conn->socks5_status = SOCKS5_HELLO;
+  conn->socks5.status = SOCKS5_HELLO;
 
   return 0;
 }
@@ -99,7 +107,7 @@ static int socks5_auth(zdtun_t *tun, zdtun_conn_t *conn) {
 
   //debug("SOCKS5_AUTH sent");
 
-  conn->socks5_status = SOCKS5_AUTH;
+  conn->socks5.status = SOCKS5_AUTH;
 
   return 0;
 }
@@ -157,42 +165,45 @@ static int socks5_req(zdtun_t *tun, zdtun_conn_t *conn) {
 
   //debug("SOCKS5_CONNECTING sent");
 
-  conn->socks5_status = SOCKS5_CONNECTING;
+  conn->socks5.status = SOCKS5_CONNECTING;
   return 0;
 }
 
 /* ******************************************************* */
 
-int handle_socks5_reply(zdtun_t *tun, zdtun_conn_t *conn, char *data, int len) {
-  if(conn->socks5_status == SOCKS5_HELLO) {
+static int handle_socks5_reply(zdtun_t *tun, zdtun_conn_t *conn, char *data, int len) {
+  if(conn->socks5.status == SOCKS5_HELLO) {
     struct socks5_srv_choice *reply = (struct socks5_srv_choice*) data;
 
     if((len != 2) || (reply->ver != 5))
-      return close_with_socks5_error(tun, conn, SOCKS5_ERR_INVALID_REPLY);
+      return close_with_proxy_error(tun, conn, PROXY_ERR_INVALID_REPLY);
 
     if(reply->cauth != 0) {
       if((reply->cauth == SOCKS5_AUTH_USERNAME_PASSWORD) && tun->socks5_user)
         return socks5_auth(tun, conn);
 
       error("SOCKS5 bad auth: %d", reply->cauth);
-      return close_with_socks5_error(tun, conn, SOCKS5_ERR_AUTH_METHOD_REJECTED);
+      return close_with_proxy_error(tun, conn, PROXY_ERR_AUTH_METHOD_REJECTED);
     }
 
     return socks5_req(tun, conn);
-  } else if(conn->socks5_status == SOCKS5_AUTH) {
+  } else if(conn->socks5.status == SOCKS5_AUTH) {
     struct socks5_auth_response *reply = (struct socks5_auth_response*) data;
 
-    if((len < sizeof(*reply)) || (reply->ver != 1) || (reply->status != 0)) {
+    if(len < sizeof(*reply))
+      return close_with_proxy_error(tun, conn, PROXY_ERR_INVALID_REPLY);
+
+    if((reply->ver != 1) || (reply->status != 0)) {
       error("SOCKS5 bad auth reply[v%d]: %d", reply->ver, reply->status);
-      return close_with_socks5_error(tun, conn, SOCKS5_ERR_AUTH_FAILED);
+      return close_with_proxy_error(tun, conn, PROXY_ERR_AUTH_FAILED);
     }
 
     return socks5_req(tun, conn);
-  } else if(conn->socks5_status == SOCKS5_CONNECTING) {
+  } else if(conn->socks5.status == SOCKS5_CONNECTING) {
     struct socks5_connect_reply *reply = (struct socks5_connect_reply*) data;
 
     if((len < 4) || (reply->ver != 5))
-      return close_with_socks5_error(tun, conn, SOCKS5_ERR_INVALID_REPLY);
+      return close_with_proxy_error(tun, conn, PROXY_ERR_INVALID_REPLY);
 
     if(reply->status != 0) {
       zdtun_conn_status_t status;
@@ -200,21 +211,21 @@ int handle_socks5_reply(zdtun_t *tun, zdtun_conn_t *conn, char *data, int len) {
 
       debug("SOCKS5 connect failed with code %d", reply->status);
 
-      conn->socks5_error = (reply->status <= SOCKS5_ERR_ADDRTYPE_UNSUPPORTED) ?
-        reply->status : SOCKS5_ERR_INVALID_REPLY;
+      conn->proxy_error = (reply->status <= PROXY_ERR_ADDRTYPE_UNSUPPORTED) ?
+        reply->status : PROXY_ERR_INVALID_REPLY;
 
       switch(reply->status) {
-        case SOCKS5_ERR_HOST_UNREACHABLE:
-        case SOCKS5_ERR_NETWORK_UNREACHABLE:
+        case PROXY_ERR_HOST_UNREACHABLE:
+        case PROXY_ERR_NETWORK_UNREACHABLE:
           status = CONN_STATUS_UNREACHABLE;
           rv = 0;
           break;
-        case SOCKS5_ERR_CONNECTION_REFUSED:
+        case PROXY_ERR_CONNECTION_REFUSED:
           status = CONN_STATUS_SOCKET_ERROR;
           rv = 0;
           break;
         default:
-          status = CONN_STATUS_SOCKS5_ERROR;
+          status = CONN_STATUS_PROXY_ERROR;
           rv = -1;
       }
 
@@ -232,7 +243,7 @@ int handle_socks5_reply(zdtun_t *tun, zdtun_conn_t *conn, char *data, int len) {
       else {
         error("invalid SOCKS5 addr type: %d", addrtype);
 
-        return close_with_socks5_error(tun, conn, SOCKS5_ERR_INVALID_REPLY);
+        return close_with_proxy_error(tun, conn, PROXY_ERR_INVALID_REPLY);
       }
 
       // DSTPORT
@@ -243,41 +254,72 @@ int handle_socks5_reply(zdtun_t *tun, zdtun_conn_t *conn, char *data, int len) {
 
       // some proxies split the BND address and port in different messages,
       // use SOCKS5_SKIP_BND to skip such bytes
-      conn->socks5_skip = to_skip;
-      conn->socks5_status = SOCKS5_SKIP_BND;
+      conn->socks5.skip = to_skip;
+      conn->socks5.status = SOCKS5_SKIP_BND;
 
       if(len > 4)
         return handle_socks5_reply(tun, conn, data + 4, len - 4);
 
       return 0;
     }
-  } else if((conn->socks5_status == SOCKS5_SKIP_BND) && (len <= conn->socks5_skip)) {
+  } else if((conn->socks5.status == SOCKS5_SKIP_BND) && (len <= conn->socks5.skip)) {
     if(conn->tuple.ipproto == IPPROTO_UDP) {
       // The BND address and port of the relay, where the datagrams must be sent
       int bnd_len = ((conn->udp.relay_ipver == 4) ? 4 : 16) + 2;
 
-      memcpy(conn->udp.relay_bnd + bnd_len - conn->socks5_skip, data, len);
+      memcpy(conn->udp.relay_bnd + bnd_len - conn->socks5.skip, data, len);
     }
 
-    conn->socks5_skip -= len;
+    conn->socks5.skip -= len;
 
-    if(conn->socks5_skip == 0) {
+    if(conn->socks5.skip == 0) {
       //debug("SOCKS5 established");
-      conn->socks5_status = SOCKS5_ESTABLISHED;
+      conn->socks5.status = SOCKS5_ESTABLISHED;
     }
 
     return 0;
   } else {
-    error("invalid SOCKS5 status: %d", conn->socks5_status);
+    error("invalid SOCKS5 status: %d", conn->socks5.status);
 
-    return close_with_socks5_error(tun, conn, SOCKS5_ERR_INVALID_REPLY);
+    return close_with_proxy_error(tun, conn, PROXY_ERR_INVALID_REPLY);
   }
 }
 
 /* ******************************************************* */
 
+static int recv_socks5_reply(zdtun_t *tun, zdtun_conn_t *conn) {
+  char buf[64];
+  int len = recv(conn->sock, buf, sizeof(buf), 0);
+
+  conn->tstamp = zdtun_now(tun);
+
+  if(len == SOCKET_ERROR)
+    return close_with_socket_error(tun, conn, "SOCKS5 TCP recv");
+
+  if(len == 0) {
+    // A TCP client is still waiting for the SYN+ACK, so it only accepts a RST
+    error("SOCKS5 server closed the connection during the handshake");
+    return close_with_proxy_error(tun, conn, PROXY_ERR_CONNECTION_CLOSED);
+  }
+
+  return handle_socks5_reply(tun, conn, buf, len);
+}
+
+/* ******************************************************* */
+
+int handle_socks5_tcp_reply(zdtun_t *tun, zdtun_conn_t *conn) {
+  int rv = recv_socks5_reply(tun, conn);
+
+  if((rv != 0) || (conn->socks5.status != SOCKS5_ESTABLISHED))
+    return rv;
+
+  return send_syn_ack(tun, conn);
+}
+
+/* ******************************************************* */
+
 // See RFC 1928 7: each datagram carries a header with its destination
-static int send_socks5_udp(zdtun_t *tun, zdtun_conn_t *conn, const char *data, uint16_t len) {
+int send_socks5_udp(zdtun_t *tun, zdtun_conn_t *conn, const char *data, uint16_t len) {
   uint8_t hdr[SOCKS5_UDP_MAX_HEADER_LEN], *p;
 
   p = hdr;
@@ -304,119 +346,6 @@ static int send_socks5_udp(zdtun_t *tun, zdtun_conn_t *conn, const char *data, u
 
 /* ******************************************************* */
 
-static int send_proxied_udp(zdtun_t *tun, zdtun_conn_t *conn, const char *data, uint16_t len) {
-  return conn->udp.dns_over_tcp ? send_dns_over_tcp(tun, conn, data, len) :
-    send_socks5_udp(tun, conn, data, len);
-}
-
-/* ******************************************************* */
-
-static int enqueue_socks5_udp(zdtun_t *tun, zdtun_conn_t *conn, const char *data, uint16_t len) {
-  udp_data_t *item;
-
-  item = calloc(1, sizeof(udp_data_t) + len);
-  if(!item) {
-    error("calloc(udp_data_t) failed");
-    zdtun_conn_close(tun, conn, CONN_STATUS_ERROR);
-    return -1;
-  }
-
-  item->len = len;
-  memcpy(item->data, data, len);
-
-  // append
-  if(conn->udp.tx_queue) {
-    udp_data_t *cur = conn->udp.tx_queue;
-    while(cur->next)
-      cur = cur->next;
-    cur->next = item;
-  } else
-    conn->udp.tx_queue = item;
-
-  conn->udp.tx_queue_len++;
-
-  return 0;
-}
-
-/* ******************************************************* */
-
-// The UDP association is kept alive by a TCP connection to the proxy (conn->sock),
-// which is established first. Meanwhile, the client datagrams are queued.
-int handle_socks5_udp_fwd(zdtun_t *tun, const zdtun_pkt_t *pkt, zdtun_conn_t *conn) {
-  if(conn->status == CONN_STATUS_NEW) {
-    int family = (tun->socks5.ipver == 4) ? PF_INET : PF_INET6;
-    int rv;
-
-    debug("Allocating new SOCKS5 connection for UDP port %d", ntohs(conn->tuple.src_port));
-
-    // protocol 0, so that it is not accounted as a TCP connection
-    socket_t sock = open_socket(tun, family, SOCK_STREAM, 0);
-
-    if(sock == INVALID_SOCKET) {
-      error("Cannot create SOCKS5 TCP socket[%d]", socket_errno);
-      zdtun_conn_close(tun, conn, CONN_STATUS_SOCKET_ERROR);
-      return -1;
-    }
-
-    conn->sock = sock;
-
-    if(conn->udp.dns_over_tcp) {
-      // Send subsequent DNS queries without waiting for the server ACK
-      int val = 1;
-      if(setsockopt(sock, SOL_TCP, TCP_NODELAY, &val, sizeof(val)) < 0)
-        error("setsockopt TCP_NODELAY failed");
-    } else {
-      // The relay socket is opened later, so its socket must not be taken by other connections
-      conn->udp.relay_reserved = 1;
-      tun->reserved_sockets++;
-    }
-
-    if((rv = connect_tcp_socket(tun, conn)) != 0)
-      return rv;
-
-    if(conn->status >= CONN_STATUS_CLOSED)
-      return 0;
-  }
-
-  if(tun->callbacks.account_packet)
-    tun->callbacks.account_packet(tun, pkt, 1 /* to zdtun */, conn);
-
-  if(socks5_in_progress(conn)) {
-    if(conn->udp.tx_queue_len >= SOCKS5_UDP_MAX_QUEUED) {
-      debug("SOCKS5 UDP queue full, dropping datagram");
-      return 0;
-    }
-
-    return enqueue_socks5_udp(tun, conn, pkt->l7, pkt->l7_len);
-  }
-
-  send_proxied_udp(tun, conn, pkt->l7, pkt->l7_len);
-
-  return 0;
-}
-
-/* ******************************************************* */
-
-static int flush_udp_queue(zdtun_t *tun, zdtun_conn_t *conn) {
-  while(conn->udp.tx_queue) {
-    udp_data_t *item = conn->udp.tx_queue;
-    int rv;
-
-    conn->udp.tx_queue = item->next;
-    conn->udp.tx_queue_len--;
-
-    rv = send_proxied_udp(tun, conn, item->data, item->len);
-    free(item);
-
-    if(rv != 0)
-      return rv;
-  }
-
-  return 0;
-}
-
-/* ******************************************************* */
-
 static int socks5_udp_established(zdtun_t *tun, zdtun_conn_t *conn) {
   static const uint8_t unspecified[16] = {0};
   uint8_t ipver = conn->udp.relay_ipver;
@@ -429,8 +358,8 @@ static int socks5_udp_established(zdtun_t *tun, zdtun_conn_t *conn) {
 
   // An unspecified address means the address of the proxy
   if(!memcmp(&relay_ip, unspecified, ip_len)) {
-    relay_ip = tun->socks5.ip;
-    ipver = tun->socks5.ipver;
+    relay_ip = tun->proxy.ip;
+    ipver = tun->proxy.ipver;
   }
 
   struct sockaddr_in6 relay_addr = {0};
@@ -451,12 +380,21 @@ static int socks5_udp_established(zdtun_t *tun, zdtun_conn_t *conn) {
   if(connect(sock, (struct sockaddr *) &relay_addr, addrlen) == SOCKET_ERROR)
     return close_with_socket_error(tun, conn, "SOCKS5 UDP connect");
 
-  return flush_udp_queue(tun, conn);
+  return flush_proxied_udp(tun, conn);
 }
 
 /* ******************************************************* */
 
-static int handle_socks5_udp_ctrl(zdtun_t *tun, zdtun_conn_t *conn) {
+int handle_socks5_udp_ctrl(zdtun_t *tun, zdtun_conn_t *conn) {
+  if(socks5_in_progress(conn)) {
+    int rv = recv_socks5_reply(tun, conn);
+
+    if((rv != 0) || (conn->socks5.status != SOCKS5_ESTABLISHED))
+      return rv;
+
+    return conn->udp.dns_over_tcp ? flush_proxied_udp(tun, conn) : socks5_udp_established(tun, conn);
+  }
+
   char buf[64];
   int len = recv(conn->sock, buf, sizeof(buf), 0);
 
@@ -466,26 +404,12 @@ static int handle_socks5_udp_ctrl(zdtun_t *tun, zdtun_conn_t *conn) {
   if(len == 0) {
     // The UDP association terminates with the TCP connection (RFC 1928 7)
     debug("SOCKS5 server closed the UDP association");
-
-    if(socks5_in_progress(conn))
-      close_with_socks5_error(tun, conn, SOCKS5_ERR_CONNECTION_CLOSED);
-    else
-      zdtun_conn_close(tun, conn, CONN_STATUS_CLOSED);
-
+    zdtun_conn_close(tun, conn, CONN_STATUS_CLOSED);
     return 0;
   }
 
-  if(!socks5_in_progress(conn)) {
-    debug("Ignoring %d bytes from the SOCKS5 TCP connection", len);
-    return 0;
-  }
-
-  int rv = handle_socks5_reply(tun, conn, buf, len);
-
-  if((rv != 0) || (conn->socks5_status != SOCKS5_ESTABLISHED))
-    return rv;
-
-  return conn->udp.dns_over_tcp ? flush_udp_queue(tun, conn) : socks5_udp_established(tun, conn);
+  debug("Ignoring %d bytes from the SOCKS5 TCP connection", len);
+  return 0;
 }
 
 /* ******************************************************* */
@@ -533,7 +457,7 @@ static int socks5_udp_src_matches(const zdtun_conn_t *conn, const uint8_t *src, 
 
 /* ******************************************************* */
 
-static int handle_socks5_udp_reply(zdtun_t *tun, zdtun_conn_t *conn) {
+int handle_socks5_udp_reply(zdtun_t *tun, zdtun_conn_t *conn) {
   int iphdr_len = zdtun_iphdr_len(tun, conn);
   char *payload_ptr = tun->reply_buf + iphdr_len + sizeof(struct udphdr);
   int len = recv(conn->udp.relay_sock, payload_ptr, REPLY_BUF_SIZE-iphdr_len-sizeof(struct udphdr), 0);
@@ -563,30 +487,4 @@ static int handle_socks5_udp_reply(zdtun_t *tun, zdtun_conn_t *conn) {
   memmove(payload_ptr, payload_ptr + hdr_len, len - hdr_len);
 
   return send_udp_reply(tun, conn, len - hdr_len);
-}
-
-/* ******************************************************* */
-
-int handle_socks5_udp_fd(zdtun_t *tun, zdtun_conn_t *conn, const fd_set *rd_fds, const fd_set *wr_fds) {
-  // The relay socket may be changed below, only handle reads for the current one
-  socket_t relay_sock = conn->udp.relay_sock;
-  int rv = 0;
-
-  if(conn->status == CONN_STATUS_CONNECTING)
-    return FD_ISSET(conn->sock, wr_fds) ? handle_tcp_connect_async(tun, conn) : 0;
-
-  if(FD_ISSET(conn->sock, rd_fds)) {
-    if(conn->udp.dns_over_tcp && !socks5_in_progress(conn))
-      return handle_dns_over_tcp_reply(tun, conn);
-
-    rv = handle_socks5_udp_ctrl(tun, conn);
-
-    if((rv != 0) || (conn->status >= CONN_STATUS_CLOSED))
-      return rv;
-  }
-
-  if((relay_sock != INVALID_SOCKET) && FD_ISSET(relay_sock, rd_fds))
-    rv = handle_socks5_udp_reply(tun, conn);
-
-  return rv;
 }

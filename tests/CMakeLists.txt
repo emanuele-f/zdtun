@@ -142,6 +142,17 @@ set(STACK_TESTS
   socks5_dns_over_tcp_refused
   socks5_dns_over_tcp_server_close
   socks5_dns_over_tcp_invalid_messages
+  http_proxy_connect
+  ipv6_client_ipv4_http_proxy
+  http_proxy_split_reply
+  http_proxy_data_after_reply
+  http_proxy_interim_replies
+  http_proxy_auth
+  http_proxy_errors
+  http_proxy_endless_reply
+  http_proxy_udp_not_proxied
+  http_proxy_dns_over_tcp_dnat
+  http_proxy_dns_over_tcp_refused
 )
 
 foreach(TEST_NAME ${STACK_TESTS})

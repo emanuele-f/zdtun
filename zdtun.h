@@ -260,28 +260,28 @@ typedef enum {
   CONN_STATUS_CLIENT_ERROR,
   CONN_STATUS_RESET,
   CONN_STATUS_UNREACHABLE,
-  CONN_STATUS_SOCKS5_ERROR,
+  CONN_STATUS_PROXY_ERROR,
 } zdtun_conn_status_t;
 
 typedef enum {
-  SOCKS5_ERR_NONE = 0,
+  PROXY_ERR_NONE = 0,
 
-  // Reply codes of the proxy, see RFC 1928 6
-  SOCKS5_ERR_GENERAL_FAILURE,
-  SOCKS5_ERR_NOT_ALLOWED_BY_RULESET,
-  SOCKS5_ERR_NETWORK_UNREACHABLE,
-  SOCKS5_ERR_HOST_UNREACHABLE,
-  SOCKS5_ERR_CONNECTION_REFUSED,
-  SOCKS5_ERR_TTL_EXPIRED,
-  SOCKS5_ERR_COMMAND_UNSUPPORTED,
-  SOCKS5_ERR_ADDRTYPE_UNSUPPORTED,
+  // SOCKS5 reply codes, see RFC 1928 6. The HTTP status codes are mapped to them
+  PROXY_ERR_GENERAL_FAILURE,
+  PROXY_ERR_NOT_ALLOWED_BY_RULESET,
+  PROXY_ERR_NETWORK_UNREACHABLE,
+  PROXY_ERR_HOST_UNREACHABLE,
+  PROXY_ERR_CONNECTION_REFUSED,
+  PROXY_ERR_TTL_EXPIRED,
+  PROXY_ERR_COMMAND_UNSUPPORTED,
+  PROXY_ERR_ADDRTYPE_UNSUPPORTED,
 
   // Errors detected by zdtun
-  SOCKS5_ERR_AUTH_METHOD_REJECTED,
-  SOCKS5_ERR_AUTH_FAILED,
-  SOCKS5_ERR_INVALID_REPLY,
-  SOCKS5_ERR_CONNECTION_CLOSED,
-} zdtun_socks5_error_t;
+  PROXY_ERR_AUTH_METHOD_REJECTED,
+  PROXY_ERR_AUTH_FAILED,
+  PROXY_ERR_INVALID_REPLY,
+  PROXY_ERR_CONNECTION_CLOSED,
+} zdtun_proxy_error_t;
 
 /*
  * @brief A connections iterator.
@@ -515,17 +515,30 @@ const char* zdtun_proto2str(int ipproto);
 const char* zdtun_conn_status2str(zdtun_conn_status_t status);
 
 /*
- * Set a socks5 proxy. Individual connections to proxy must be marked
+ * Set a SOCKS5 proxy. Individual connections to proxy must be marked
  * by calling zdtun_conn_proxy. TCP and unicast UDP connections are supported,
  * the latter requires a proxy which supports the UDP ASSOCIATE command.
  * zdtun_conn_proxy returns 1 if the connection will be proxied.
+ * The proxy must be set before creating the connections.
  */
 void zdtun_set_socks5_proxy(zdtun_t *tun, const zdtun_ip_t *proxy_ip, uint16_t proxy_port, uint8_t ipver);
 
 /*
  * Enable SOCKS5 username/password authentication
  */
-void zdtun_set_socks5_userpass(zdtun_t *tun, const char *username, const char *password);
+void zdtun_set_socks5_proxy_userpass(zdtun_t *tun, const char *username, const char *password);
+
+/*
+ * Set an HTTP proxy, as an alternative to the SOCKS5 one. The connections are
+ * proxied via the CONNECT method, so only TCP and DNS over TCP are supported.
+ * The proxy must be set before creating the connections.
+ */
+void zdtun_set_http_proxy(zdtun_t *tun, const zdtun_ip_t *proxy_ip, uint16_t proxy_port, uint8_t ipver);
+
+/*
+ * Enable HTTP proxy Basic authentication
+ */
+void zdtun_set_http_proxy_userpass(zdtun_t *tun, const char *username, const char *password);
 
 /* Connection methods */
 void* zdtun_conn_get_userdata(const zdtun_conn_t *conn);
@@ -533,7 +546,7 @@ void zdtun_conn_set_userdata(zdtun_conn_t *conn, void *userdata);
 uint8_t zdtun_conn_proxy(zdtun_conn_t *conn);
 
 /*
- * Proxify a UDP DNS connection via SOCKS5, sending the DNS query over TCP.
+ * Proxify a UDP DNS connection, sending the DNS query over TCP.
  * Must be called before the first packet is forwarded.
  */
 uint8_t zdtun_conn_proxy_dns_over_tcp(zdtun_conn_t *conn);
@@ -548,7 +561,7 @@ const zdtun_5tuple_t* zdtun_conn_get_5tuple(const zdtun_conn_t *conn);
 time_t zdtun_conn_get_last_seen(const zdtun_conn_t *conn);
 zdtun_conn_status_t zdtun_conn_get_status(const zdtun_conn_t *conn);
 int zdtun_conn_get_error(const zdtun_conn_t *conn);
-zdtun_socks5_error_t zdtun_conn_get_socks5_error(const zdtun_conn_t *conn);
+zdtun_proxy_error_t zdtun_conn_get_proxy_error(const zdtun_conn_t *conn);
 socket_t zdtun_conn_get_socket(const zdtun_conn_t *conn);
 char* zdtun_5tuple2str(const zdtun_5tuple_t *tuple, char *buf, size_t bufsize);
 

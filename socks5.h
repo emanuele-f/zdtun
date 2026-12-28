@@ -32,13 +32,18 @@ typedef enum {
   SOCKS5_ESTABLISHED
 } socks5_status_t;
 
-#define socks5_in_progress(c) ((c->proxy_mode == PROXY_SOCKS5)\
-  && (c->socks5_status != SOCKS5_ESTABLISHED))
+typedef struct {
+  socks5_status_t status;
+  uint8_t skip;
+} socks5_state_t;
 
-int close_with_socks5_error(zdtun_t *tun, zdtun_conn_t *conn, zdtun_socks5_error_t err);
+#define socks5_in_progress(c) ((c->proxy_mode == PROXY_SOCKS5)\
+  && (c->socks5.status != SOCKS5_ESTABLISHED))
+
 int socks5_connect(zdtun_t *tun, zdtun_conn_t *conn);
-int handle_socks5_reply(zdtun_t *tun, zdtun_conn_t *conn, char *data, int len);
-int handle_socks5_udp_fwd(zdtun_t *tun, const zdtun_pkt_t *pkt, zdtun_conn_t *conn);
-int handle_socks5_udp_fd(zdtun_t *tun, zdtun_conn_t *conn, const fd_set *rd_fds, const fd_set *wr_fds);
+int handle_socks5_tcp_reply(zdtun_t *tun, zdtun_conn_t *conn);
+int send_socks5_udp(zdtun_t *tun, zdtun_conn_t *conn, const char *data, uint16_t len);
+int handle_socks5_udp_ctrl(zdtun_t *tun, zdtun_conn_t *conn);
+int handle_socks5_udp_reply(zdtun_t *tun, zdtun_conn_t *conn);
 
 #endif
