@@ -477,13 +477,12 @@ zdtun_conn_t* zdtun_easy_forward(zdtun_t *tun, const char *pkt_buf, int pkt_len)
 /*
  * Forward a client packet through the pivot.
  *
- * @param tun a zdtun instance.
- * @param pkt the packet to forward.
  * @param conn the connection, obtained by calling zdtun_lookup.
+ * @param pkt the packet to forward.
  *
  * @return 0 on success, errcode otherwise.
  */
-int zdtun_forward(zdtun_t *tun, const zdtun_pkt_t *pkt, zdtun_conn_t *conn);
+int zdtun_forward(zdtun_conn_t *conn, const zdtun_pkt_t *pkt);
 
 /*
  * Look up a flow or create it if it's not found.
@@ -556,7 +555,7 @@ uint8_t zdtun_conn_proxy_dns_over_tcp(zdtun_conn_t *conn);
  * also proxied, the proxy is asked to connect to such destination.
  */
 void zdtun_conn_dnat(zdtun_conn_t *conn, const zdtun_ip_t *proxy_ip, uint16_t proxy_port, uint8_t ipver);
-void zdtun_conn_close(zdtun_t *tun, zdtun_conn_t *conn, zdtun_conn_status_t status);
+void zdtun_conn_close(zdtun_conn_t *conn, zdtun_conn_status_t status);
 const zdtun_5tuple_t* zdtun_conn_get_5tuple(const zdtun_conn_t *conn);
 time_t zdtun_conn_get_last_seen(const zdtun_conn_t *conn);
 zdtun_conn_status_t zdtun_conn_get_status(const zdtun_conn_t *conn);
@@ -570,14 +569,14 @@ char* zdtun_5tuple2str(const zdtun_5tuple_t *tuple, char *buf, size_t bufsize);
 /*
  * Returns the size of the IP header sent to the client.
  */
-int zdtun_iphdr_len(zdtun_t *tun, zdtun_conn_t *conn);
+int zdtun_iphdr_len(zdtun_conn_t *conn);
 
 /*
  * Builds the IP header for the given connection and writes it to pkt_buf.
  * The buffer should be big enough to host the header, whose size can be retrieved via
  * zdtun_iphdr_len.
  */
-void zdtun_make_iphdr(zdtun_t *tun, zdtun_conn_t *conn, char *pkt_buf, u_int16_t l3_len);
+void zdtun_make_iphdr(zdtun_conn_t *conn, char *pkt_buf, u_int16_t l3_len);
 
 /*
  * Calculates the checksum for L3 headers (e.g. TCP, UDP).
@@ -590,6 +589,6 @@ void zdtun_make_iphdr(zdtun_t *tun, zdtun_conn_t *conn, char *pkt_buf, u_int16_t
  * @note this checksum should be calculated after the IP, L3 header and the payload is fixed.
  *       Ensure to set the L3 header checksum to 0 before calling this function.
  */
-uint16_t zdtun_l3_checksum(zdtun_t *tun, zdtun_conn_t *conn, char *ipbuf, char *l3, uint16_t l3_len);
+uint16_t zdtun_l3_checksum(zdtun_conn_t *conn, char *ipbuf, char *l3, uint16_t l3_len);
 
 #endif

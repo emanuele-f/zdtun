@@ -496,7 +496,7 @@ static void test_rst_delivered_on_close() {
   test_setup_with_mss(&ctx, 1000);
 
   zdtun_conn_t *conn = lookup_client_conn(&ctx, 0);
-  zdtun_conn_close(ctx.tun, conn, CONN_STATUS_SOCKET_ERROR);
+  zdtun_conn_close(conn, CONN_STATUS_SOCKET_ERROR);
 
   assert(ctx.num_rsts == 1);
   assert(ctx.num_closes == 1);
@@ -514,7 +514,7 @@ static void test_failed_rst_closes_once() {
   ctx.fail_rst = 1;
 
   zdtun_conn_t *conn = lookup_client_conn(&ctx, 0);
-  zdtun_conn_close(ctx.tun, conn, CONN_STATUS_SOCKET_ERROR);
+  zdtun_conn_close(conn, CONN_STATUS_SOCKET_ERROR);
 
   assert(ctx.num_rsts == 1);
   assert(ctx.num_closes == 1);
@@ -567,7 +567,7 @@ static void test_unforwarded_conn_close_sends_no_rst() {
   test_init(&ctx, on_send_client);
 
   zdtun_conn_t *conn = lookup_client_conn(&ctx, 1);
-  zdtun_conn_close(ctx.tun, conn, CONN_STATUS_CLOSED);
+  zdtun_conn_close(conn, CONN_STATUS_CLOSED);
 
   assert(ctx.num_rsts == 0);
   assert(ctx.num_closes == 1);
@@ -606,11 +606,11 @@ static void forward_with_socket_error(test_ctx_t *ctx, const char *buf, int len)
   assert(conn != NULL);
 
   force_socket_error = EMFILE;
-  assert(zdtun_forward(ctx->tun, &pkt, conn) != 0);
+  assert(zdtun_forward(conn, &pkt) != 0);
   force_socket_error = 0;
 
   assert(zdtun_conn_get_status(conn) == CONN_STATUS_SOCKET_ERROR);
-  zdtun_conn_close(ctx->tun, conn, CONN_STATUS_ERROR);
+  zdtun_conn_close(conn, CONN_STATUS_ERROR);
 }
 
 /* ******************************************************* */

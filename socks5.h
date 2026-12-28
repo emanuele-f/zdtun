@@ -37,13 +37,13 @@ typedef struct {
   uint8_t skip;
 } socks5_state_t;
 
-#define socks5_in_progress(c) ((c->proxy_mode == PROXY_SOCKS5)\
+#define socks5_in_progress(c) (c->proxied && (c->tun->proxy_mode == PROXY_SOCKS5)\
   && (c->socks5.status != SOCKS5_ESTABLISHED))
 
-int socks5_connect(zdtun_t *tun, zdtun_conn_t *conn);
-int handle_socks5_tcp_reply(zdtun_t *tun, zdtun_conn_t *conn);
-int send_socks5_udp(zdtun_t *tun, zdtun_conn_t *conn, const char *data, uint16_t len);
-int handle_socks5_udp_ctrl(zdtun_t *tun, zdtun_conn_t *conn);
-int handle_socks5_udp_reply(zdtun_t *tun, zdtun_conn_t *conn);
+int socks5_connect(zdtun_conn_t *conn);
+int handle_socks5_tcp_reply(zdtun_conn_t *conn);
+int send_socks5_udp(zdtun_conn_t *conn, const char *data, uint16_t len);
+int handle_socks5_udp_ctrl(zdtun_conn_t *conn);
+int handle_socks5_udp_reply(zdtun_conn_t *conn);
 
 #endif

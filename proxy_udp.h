@@ -24,8 +24,8 @@
 #ifndef __ZDTUN_PROXY_UDP_H__
 #define __ZDTUN_PROXY_UDP_H__
 
-int handle_proxied_udp_fwd(zdtun_t *tun, const zdtun_pkt_t *pkt, zdtun_conn_t *conn);
-int handle_proxied_udp_fd(zdtun_t *tun, zdtun_conn_t *conn, const fd_set *rd_fds, const fd_set *wr_fds);
-int flush_proxied_udp(zdtun_t *tun, zdtun_conn_t *conn);
+int handle_proxied_udp_fwd(zdtun_conn_t *conn, const zdtun_pkt_t *pkt);
+int handle_proxied_udp_fd(zdtun_conn_t *conn, const fd_set *rd_fds, const fd_set *wr_fds);
+int flush_proxied_udp(zdtun_conn_t *conn);
 
 #endif

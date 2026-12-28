@@ -34,10 +34,10 @@ typedef struct {
   uint16_t reply_len;
 } http_proxy_state_t;
 
-#define http_proxy_in_progress(c) ((c->proxy_mode == PROXY_HTTP)\
+#define http_proxy_in_progress(c) (c->proxied && (c->tun->proxy_mode == PROXY_HTTP)\
   && !c->http_proxy.established)
 
-int http_proxy_connect(zdtun_t *tun, zdtun_conn_t *conn);
-int handle_http_proxy_reply(zdtun_t *tun, zdtun_conn_t *conn);
+int http_proxy_connect(zdtun_conn_t *conn);
+int handle_http_proxy_reply(zdtun_conn_t *conn);
 
 #endif

@@ -120,11 +120,11 @@ static zdtun_conn_t* data_out(zdtun_t *tun, const char *pkt_buf, int pkt_len) {
   if((proxy_ipver != 0) && (pkt.tuple.ipproto == IPPROTO_TCP))
     zdtun_conn_proxy(conn);
 
-  if(zdtun_forward(tun, &pkt, conn) != 0) {
+  if(zdtun_forward(conn, &pkt) != 0) {
     error("zdtun_forward failed");
 
     /* Close the connection as soon an any error occurs */
-    zdtun_conn_close(tun, conn, CONN_STATUS_ERROR);
+    zdtun_conn_close(conn, CONN_STATUS_ERROR);
     return NULL;
   }
 

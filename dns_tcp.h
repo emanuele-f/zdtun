@@ -24,7 +24,7 @@
 #ifndef __ZDTUN_DNS_TCP_H__
 #define __ZDTUN_DNS_TCP_H__
 
-int send_dns_over_tcp(zdtun_t *tun, zdtun_conn_t *conn, const char *data, uint16_t len);
-int handle_dns_over_tcp_reply(zdtun_t *tun, zdtun_conn_t *conn);
+int send_dns_over_tcp(zdtun_conn_t *conn, const char *data, uint16_t len);
+int handle_dns_over_tcp_reply(zdtun_conn_t *conn);
 
 #endif

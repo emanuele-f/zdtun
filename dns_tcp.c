@@ -93,7 +93,7 @@ static int dns_truncate_reply(uint8_t *reply, int len) {
 
 /* ******************************************************* */
 
-int send_dns_over_tcp(zdtun_t *tun, zdtun_conn_t *conn, const char *data, uint16_t len) {
+int send_dns_over_tcp(zdtun_conn_t *conn, const char *data, uint16_t len) {
   uint16_t msg_len = htons(len);
 
   if(len < DNS_HEADER_LEN) {
@@ -106,13 +106,13 @@ int send_dns_over_tcp(zdtun_t *tun, zdtun_conn_t *conn, const char *data, uint16
   // Each message is preceded by its size (RFC 1035 4.2.2)
   int rv = send_with_header(conn->sock, &msg_len, sizeof(msg_len), data, len, MSG_DONTWAIT);
   if(rv < 0) {
-    close_with_socket_error(tun, conn, "DNS over TCP send");
+    close_with_socket_error(conn, "DNS over TCP send");
     return -1;
   }
 
   if(rv != (int)(sizeof(msg_len) + len)) {
     error("DNS over TCP partial send");
-    zdtun_conn_close(tun, conn, CONN_STATUS_SOCKET_ERROR);
+    zdtun_conn_close(conn, CONN_STATUS_SOCKET_ERROR);
     return -1;
   }
 
@@ -123,17 +123,17 @@ int send_dns_over_tcp(zdtun_t *tun, zdtun_conn_t *conn, const char *data, uint16
 
 /* ******************************************************* */
 
-int handle_dns_over_tcp_reply(zdtun_t *tun, zdtun_conn_t *conn) {
+int handle_dns_over_tcp_reply(zdtun_conn_t *conn) {
   char *buf = conn->udp.dns_rx_buf ? conn->udp.dns_rx_buf : (char*) &conn->udp.dns_rx_len;
   int size = conn->udp.dns_rx_buf ? conn->udp.dns_rx_len : sizeof(conn->udp.dns_rx_len);
   int len = recv(conn->sock, buf + conn->udp.dns_rx_sofar, size - conn->udp.dns_rx_sofar, 0);
 
   if(len == SOCKET_ERROR)
-    return close_with_socket_error(tun, conn, "DNS over TCP recv");
+    return close_with_socket_error(conn, "DNS over TCP recv");
 
   if(len == 0) {
     debug("DNS over TCP connection closed by the server");
-    zdtun_conn_close(tun, conn, CONN_STATUS_CLOSED);
+    zdtun_conn_close(conn, CONN_STATUS_CLOSED);
     return 0;
   }
 
@@ -152,23 +152,23 @@ int handle_dns_over_tcp_reply(zdtun_t *tun, zdtun_conn_t *conn) {
 
     if(!conn->udp.dns_rx_buf) {
       error("Cannot receive DNS over TCP message (%d bytes)", conn->udp.dns_rx_len);
-      zdtun_conn_close(tun, conn, CONN_STATUS_ERROR);
+      zdtun_conn_close(conn, CONN_STATUS_ERROR);
       return -1;
     }
 
     return 0;
   }
 
-  int hdrs_len = zdtun_iphdr_len(tun, conn) + UDP_HEADER_LEN;
+  int hdrs_len = zdtun_iphdr_len(conn) + UDP_HEADER_LEN;
   int max_len = min(conn->udp.dns_max_reply, REPLY_BUF_SIZE - hdrs_len);
 
   if(size > max_len)
     size = dns_truncate_reply((uint8_t*) buf, size);
 
-  memcpy(tun->reply_buf + hdrs_len, buf, size);
+  memcpy(conn->tun->reply_buf + hdrs_len, buf, size);
 
   free(buf);
   conn->udp.dns_rx_buf = NULL;
 
-  return send_udp_reply(tun, conn, size);
+  return send_udp_reply(conn, size);
 }

@@ -86,12 +86,12 @@ void zdtun_set_http_proxy_userpass(zdtun_t *tun, const char *username, const cha
 
 /* ******************************************************* */
 
-int http_proxy_connect(zdtun_t *tun, zdtun_conn_t *conn) {
+int http_proxy_connect(zdtun_conn_t *conn) {
   const proxy_t *dnat = conn->dnat;
   uint8_t ipver = dnat ? dnat->ipver : conn->tuple.ipver;
   const zdtun_ip_t *ip = dnat ? &dnat->ip : &conn->tuple.dst_ip;
   uint16_t port = ntohs(dnat ? dnat->port : conn->tuple.dst_port);
-  const char *auth = tun->http_proxy_auth;
+  const char *auth = conn->tun->http_proxy_auth;
   char ip_str[INET6_ADDRSTRLEN];
   char dst[INET6_ADDRSTRLEN + 8]; // "[ip]:port"
 
@@ -103,7 +103,7 @@ int http_proxy_connect(zdtun_t *tun, zdtun_conn_t *conn) {
 
   if(!req) {
     error("malloc(HTTP CONNECT) failed");
-    zdtun_conn_close(tun, conn, CONN_STATUS_ERROR);
+    zdtun_conn_close(conn, CONN_STATUS_ERROR);
     return -1;
   }
 
@@ -114,31 +114,31 @@ int http_proxy_connect(zdtun_t *tun, zdtun_conn_t *conn) {
   free(req);
 
   if(rv < 0)
-    return close_with_socket_error(tun, conn, "HTTP CONNECT send");
+    return close_with_socket_error(conn, "HTTP CONNECT send");
 
   return 0;
 }
 
 /* ******************************************************* */
 
-static int http_proxy_connect_failed(zdtun_t *tun, zdtun_conn_t *conn, int code) {
+static int http_proxy_connect_failed(zdtun_conn_t *conn, int code) {
   debug("HTTP CONNECT failed with code %d", code);
 
   switch(code) {
     case 403: // Forbidden
     case 405: // Method Not Allowed
-      return close_with_proxy_error(tun, conn, PROXY_ERR_NOT_ALLOWED_BY_RULESET);
+      return close_with_proxy_error(conn, PROXY_ERR_NOT_ALLOWED_BY_RULESET);
     case 407: // Proxy Authentication Required
-      return close_with_proxy_error(tun, conn, tun->http_proxy_auth ?
+      return close_with_proxy_error(conn, conn->tun->http_proxy_auth ?
         PROXY_ERR_AUTH_FAILED : PROXY_ERR_AUTH_METHOD_REJECTED);
     case 502: // Bad Gateway
     case 503: // Service Unavailable
     case 504: // Gateway Timeout
       conn->proxy_error = PROXY_ERR_HOST_UNREACHABLE;
-      zdtun_conn_close(tun, conn, CONN_STATUS_UNREACHABLE);
+      zdtun_conn_close(conn, CONN_STATUS_UNREACHABLE);
       return 0;
     default:
-      return close_with_proxy_error(tun, conn, PROXY_ERR_GENERAL_FAILURE);
+      return close_with_proxy_error(conn, PROXY_ERR_GENERAL_FAILURE);
   }
 }
 
@@ -170,7 +170,7 @@ static int http_proxy_status_code(const http_proxy_state_t *state) {
 
 /* ******************************************************* */
 
-int handle_http_proxy_reply(zdtun_t *tun, zdtun_conn_t *conn) {
+int handle_http_proxy_reply(zdtun_conn_t *conn) {
   http_proxy_state_t *state = &conn->http_proxy;
   uint8_t completed = 0;
   char buf[1024];
@@ -180,11 +180,11 @@ int handle_http_proxy_reply(zdtun_t *tun, zdtun_conn_t *conn) {
   int len = recv(conn->sock, buf, sizeof(buf), MSG_PEEK);
 
   if(len == SOCKET_ERROR)
-    return close_with_socket_error(tun, conn, "HTTP proxy recv");
+    return close_with_socket_error(conn, "HTTP proxy recv");
 
   if(len == 0) {
     error("HTTP proxy closed the connection during the handshake");
-    return close_with_proxy_error(tun, conn, PROXY_ERR_CONNECTION_CLOSED);
+    return close_with_proxy_error(conn, PROXY_ERR_CONNECTION_CLOSED);
   }
 
   while((hdr_len < len) && !completed) {
@@ -201,16 +201,16 @@ int handle_http_proxy_reply(zdtun_t *tun, zdtun_conn_t *conn) {
   }
 
   if(recv(conn->sock, buf, hdr_len, 0) != hdr_len)
-    return close_with_socket_error(tun, conn, "HTTP proxy recv");
+    return close_with_socket_error(conn, "HTTP proxy recv");
 
-  conn->tstamp = zdtun_now(tun);
+  conn->tstamp = zdtun_now(conn->tun);
   state->reply_len += hdr_len;
 
   if(memcmp(state->status_line, HTTP_PROXY_VERSION,
         min(state->status_len, sizeof(HTTP_PROXY_VERSION) - 1)) ||
       (state->reply_len > HTTP_PROXY_MAX_REPLY_LEN)) {
     error("Invalid HTTP proxy reply");
-    return close_with_proxy_error(tun, conn, PROXY_ERR_INVALID_REPLY);
+    return close_with_proxy_error(conn, PROXY_ERR_INVALID_REPLY);
   }
 
   if(!completed)
@@ -219,7 +219,7 @@ int handle_http_proxy_reply(zdtun_t *tun, zdtun_conn_t *conn) {
   int code = http_proxy_status_code(state);
   if(code < 0) {
     error("Invalid HTTP proxy status code");
-    return close_with_proxy_error(tun, conn, PROXY_ERR_INVALID_REPLY);
+    return close_with_proxy_error(conn, PROXY_ERR_INVALID_REPLY);
   }
 
   // Interim responses can precede the final one, see RFC 9110 15.2
@@ -230,9 +230,9 @@ int handle_http_proxy_reply(zdtun_t *tun, zdtun_conn_t *conn) {
   }
 
   if((code < 200) || (code > 299))
-    return http_proxy_connect_failed(tun, conn, code);
+    return http_proxy_connect_failed(conn, code);
 
   state->established = 1;
 
-  return (conn->tuple.ipproto == IPPROTO_TCP) ? send_syn_ack(tun, conn) : flush_proxied_udp(tun, conn);
+  return (conn->tuple.ipproto == IPPROTO_TCP) ? send_syn_ack(conn) : flush_proxied_udp(conn);
 }
